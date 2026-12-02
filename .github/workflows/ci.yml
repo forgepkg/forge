@@ -87,7 +87,7 @@ jobs:
   # base branch, a merge group with the group ahead of it in the queue or
   # main, a push with the branch's previous commit, a manual run given a
   # `base` branch with the commit it forked off that branch) and sets one
-  # output per group of paths (rust, changelog, release, audit, web, image,
+  # output per group of paths (rust, changelog, release, web, image,
   # kubernetes), and a job whose groups are all `false` is skipped, which
   # passes a required check. A change to this file counts for the groups of
   # the jobs it changes (#365), or for every group when it changes anything
@@ -106,7 +106,6 @@ jobs:
       rust: ${{ steps.changes.outputs.rust }}
       changelog: ${{ steps.changes.outputs.changelog }}
       release: ${{ steps.changes.outputs.release }}
-      audit: ${{ steps.changes.outputs.audit }}
       web: ${{ steps.changes.outputs.web }}
       image: ${{ steps.changes.outputs.image }}
       kubernetes: ${{ steps.changes.outputs.kubernetes }}
@@ -230,26 +229,6 @@ jobs:
       # leaves only the crates' docs to build.
       - name: API docs (cargo xtask doc-check)
         run: cargo xtask doc-check
-
-  # ── Dependency advisories (RustSec) ────────────────────────────────────────
-  # Fails on any known vulnerability in Cargo.lock. Accepted advisories, each
-  # with a one-line rationale, live in .cargo/audit.toml. Reads only the
-  # lockfile (no build), so it is quick and needs no toolchain cache. Runs
-  # only for a change to either file; an advisory published for a dependency
-  # no change touches fails the daily run of audit.yml instead.
-  audit:
-    name: audit
-    runs-on: ubuntu-latest
-    needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.audit != 'false' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install cargo-audit (prebuilt, pinned)
-        uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
-        with:
-          tool: cargo-audit@0.22.2
-      - name: cargo audit
-        run: cargo audit
 
   # ── Unit + integration tests ───────────────────────────────────────────────
   # The integration tests start their own Postgres, versitygw and Redis with
@@ -464,7 +443,7 @@ jobs:
       - name: Production build (vite build -> web/dist)
         run: pnpm run build
       # Known-vulnerability check of the shipped (non-dev) web dependencies;
-      # the Rust side is covered by the `audit` job.
+      # the Rust side is covered by the Audit workflow (audit.yml).
       - name: Dependency audit (pnpm audit --prod)
         run: pnpm audit --prod
       - name: Upload built SPA
