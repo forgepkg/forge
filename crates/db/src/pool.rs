@@ -39,23 +39,25 @@ fn acquire_time_level() -> log::LevelFilter {
     }
 }
 
-/// Begin a transaction on a connection of `pool`. Use this, never
-/// `Pool::begin`: it is safe against cancellation.
+/// Begin a transaction on a connection of `pool`. Use this rather than
+/// `Pool::begin`: it is safe against cancellation with every sqlx release.
 ///
-/// sqlx (0.9) counts a transaction only once Postgres has answered its
-/// `BEGIN`. A `pool.begin()` dropped while that answer is in flight (an
+/// sqlx up to 0.9.0 counted a transaction only once Postgres had answered its
+/// `BEGIN`. A `pool.begin()` dropped while that answer was in flight (an
 /// aborted task, a request whose client went away or whose deadline passed,
-/// a `select!`) therefore queues no `ROLLBACK`, and the connection goes back
-/// to the pool inside an open transaction that sqlx does not know of. Every
-/// statement run on it afterwards joins that transaction: its writes are not
-/// committed and other connections do not see them, its row locks are held,
-/// `now()` stands still; until a transaction later begun on the connection
-/// commits it all, or rolls it all back, or the pool closes the idle
-/// connection (10 to 20 minutes later) and Postgres rolls it back.
+/// a `select!`) therefore queued no `ROLLBACK`, and the connection went back
+/// to the pool inside an open transaction that sqlx did not know of. Every
+/// statement run on it afterwards joined that transaction: its writes were
+/// not committed and other connections did not see them, its row locks were
+/// held, `now()` stood still; until a transaction later begun on the
+/// connection committed it all, or rolled it all back, or the pool closed the
+/// idle connection (10 to 20 minutes later) and Postgres rolled it back.
 ///
 /// The `BEGIN` therefore runs in a task of its own, which finishes even when
 /// the caller is dropped; the transaction nobody took is then dropped, and
-/// rolled back, like any other.
+/// rolled back, like any other. sqlx 0.9.1 counts the transaction before it
+/// waits for the answer, so its own `Pool::begin` rolls back as well
+/// (`tests/begin.rs` checks both).
 ///
 /// The connection is acquired here, in the caller, before that task starts:
 /// dropping an acquire is safe, and a caller dropped while it waits for a
