@@ -21,7 +21,7 @@ url = { workspace = true }
 tar = { version = "0.4", default-features = false }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 # Pure Rust xz, both ways (Apache-2.0).
-lzma-rust2 = { version = "0.24", default-features = false, features = ["std", "encoder", "optimization", "xz"] }
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "encoder", "optimization", "xz"] }
 # Pure Rust zstd decoding (MIT): Ubuntu builds its packages with zstd.
 ruzstd = "0.9"
 
