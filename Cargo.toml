@@ -199,7 +199,7 @@ aws-lc-rs = { version = "1.18" }
 parquet = { version = "60", default-features = false, features = ["snap"] }
 parquet_derive = { version = "60" }
 # Country and ASN lookups in MaxMind databases (crates/traffic).
-maxminddb = { version = "0.32" }
+maxminddb = { version = "0.33" }
 
 # Temp files
 tempfile = { version = "3" }
