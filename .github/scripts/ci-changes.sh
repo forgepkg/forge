@@ -40,15 +40,15 @@ COMMON=(.github/scripts/ci-changes.sh)
 # jobs would hide a change from the jobs using it; ci.yml has none.)
 CI=.github/workflows/ci.yml
 declare -A CI_JOB_GROUP=(
-    [fmt]=changelog [clippy]=rust [audit]=audit [test]=rust
+    [fmt]=changelog [clippy]=rust [test]=rust
     [docker-platform]=image [docker]=image [kubernetes]=kubernetes [web]=web
     [oci-e2e]=rust [raw-e2e]=rust [apt-e2e]=rust [npm-e2e]=rust [e2e]=rust [web-e2e]=web
 )
 
 # Rust: the workspace, what its build and tests read from outside the crates
 # (web/index.html and docker/forge.docker.toml are compiled in), and the
-# scripts the Rust jobs run. Not .cargo/audit.toml, which only cargo-audit
-# reads.
+# scripts the Rust jobs run. Not .cargo/audit.toml, which only the Audit
+# workflow's cargo-audit reads (audit.yml).
 RUST=(
     Cargo.toml Cargo.lock rust-toolchain.toml .cargo ':(exclude).cargo/audit.toml'
     crates xtask migrations .sqlx fixtures
@@ -68,7 +68,6 @@ RELEASE=(
     web/package.json deploy/kubernetes/base/kustomization.yaml deploy/helm/forge/Chart.yaml
     .github/scripts/release-channels.sh
 )
-AUDIT=(Cargo.lock .cargo/audit.toml)
 WEB=(web)
 # What the image is built from beyond the sources clippy, test and web check,
 # and what its smoke test reads.
@@ -87,7 +86,7 @@ KUBERNETES=(
     .github/scripts/image-pin-check.sh .github/scripts/kustomize-check.sh
     .github/scripts/helm-check.sh
 )
-JOB_GROUPS=(rust changelog release audit web image kubernetes)
+JOB_GROUPS=(rust changelog release web image kubernetes)
 
 out=${GITHUB_OUTPUT:-/dev/stdout}
 summary=${GITHUB_STEP_SUMMARY:-/dev/null}

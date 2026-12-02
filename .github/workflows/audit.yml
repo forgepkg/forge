@@ -1,14 +1,17 @@
 name: Audit
 
 # Checks the default branch's Cargo.lock against the RustSec advisory
-# database every morning at 9:00 Berlin time, and on demand. CI's `audit` job
-# (ci.yml) runs only for a change to Cargo.lock or .cargo/audit.toml, so an
-# advisory published for a dependency that no change touches turns up here,
-# as a failed run. GitHub notifies the user who created the workflow, or who
-# last changed its `cron` line or re-enabled it, of a scheduled run that
-# fails: on github.com and by email, as their notification settings for
-# Actions say. Fix it as in CI: update the crate, or accept the advisory in
-# .cargo/audit.toml with a rationale. Forks do not run it.
+# database every morning at 9:00 Berlin time, and on demand: `cargo audit`
+# fails on any known vulnerability, and reads only the lockfile (no build).
+# This is the only place it runs. CI (ci.yml) has no audit job, so an
+# advisory, which can be published any day and mostly for a dependency no
+# change touches, never fails a pull request; it turns up here, as a failed
+# run. GitHub notifies the user who created the workflow, or who last changed
+# its `cron` line or re-enabled it, of a scheduled run that fails: on
+# github.com and by email, as their notification settings for Actions say.
+# Fix it in a pull request of its own: update the crate, or accept the
+# advisory in .cargo/audit.toml with a rationale; then run the workflow on
+# that pull request's branch to check it. Forks do not run it.
 on:
   schedule:
     - cron: "0 9 * * *"
@@ -19,7 +22,6 @@ permissions:
   contents: read
 
 jobs:
-  # The same steps as ci.yml's `audit` job; keep the cargo-audit pin in line.
   audit:
     name: audit
     runs-on: ubuntu-latest
