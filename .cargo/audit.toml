@@ -14,4 +14,10 @@ ignore = [
     # cx448), which forge-server never uses with a secret key: apt's signing
     # keys are Ed25519 (curve25519-dalek), other algorithms are refused.
     "RUSTSEC-2026-0387",
+    # curve25519-dalek 4.1 wrong scalar multiplication in its AVX-512 backend
+    # (fixed in 5.1.0 only; rPGP 0.21, pgp, needs 4.x): that backend is
+    # compiled on a nightly rustc alone. Forge is built with the pinned stable
+    # toolchain (rust-toolchain.toml, the Dockerfile's rust image), which
+    # compiles the AVX2 and serial backends; neither is affected.
+    "RUSTSEC-2026-0620",
 ]
