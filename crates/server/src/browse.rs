@@ -462,8 +462,9 @@ pub struct PackageDetail {
     /// recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cached_at: Option<DateTime<Utc>>,
-    /// Whether a refresh from the upstream is under way off the request: a
-    /// look again shortly shows what it found.
+    /// Whether a refresh from the upstream is under way off a request, until
+    /// it has stored all it fetches: a look again once it is gone shows what
+    /// it found.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub refreshing: bool,
 }
@@ -526,8 +527,8 @@ async fn package_target(
 /// detail says when the upstream last listed the package (`cached_at`). Once
 /// that is past the proxy's metadata TTL, or older than its last edit or
 /// cache invalidation, the page starts a refresh off the request
-/// ([`BackgroundRefreshes`]), and says so (`refreshing`): the next look shows
-/// what the upstream answered.
+/// ([`BackgroundRefreshes`]), and says so (`refreshing`) until that refresh
+/// has ended: the next look then shows all the upstream answered.
 pub async fn package_detail(
     State(state): State<AppState>,
     Path((repo_name, id)): Path<(String, String)>,
@@ -539,9 +540,10 @@ pub async fn package_detail(
         Err(response) => return response,
     };
     let listing = listing_of(&state, &repo, &format, &principal, &lower).await;
-    let refreshing = state
-        .browse_refreshes
-        .start(&state, listing.due, &principal, &lower);
+    let refreshing =
+        state
+            .browse_refreshes
+            .start(&state, listing.due, &listing.holding, &principal, &lower);
     cached_detail(
         &state,
         &repo,
@@ -868,6 +870,10 @@ struct Listing {
     /// refresh: never recorded, past the proxy's metadata TTL, or older than
     /// its last edit or cache invalidation (`updated_at`).
     due: Vec<Repository>,
+    /// The ids of the proxies holding the package, due or not: a refresh
+    /// under way on one of them is one of the page's, also once it stored
+    /// the listing and the proxy is no longer due.
+    holding: Vec<i64>,
 }
 
 /// The [`Listing`] of package `lower` of `repo`: a proxy's own, a group's
@@ -920,6 +926,7 @@ async fn listing_of(
         if !held.holds {
             continue;
         }
+        listing.holding.push(proxy.id);
         if let Some(at) = held.listed_at {
             listing.cached_at = Some(listing.cached_at.map_or(at, |oldest| oldest.min(at)));
         }
@@ -967,15 +974,24 @@ impl BackgroundRefreshes {
     /// Refresh package `lower` of each of the `due` proxies off the request
     /// ([`refresh_from_upstream`], for `principal`), unless its refresh is
     /// under way, one ended within the cooldown, or the instance runs as
-    /// many as it may. Whether one of them is under way now.
+    /// many as it may. Whether a refresh of the package is under way now on
+    /// one of them or of the proxies `holding` it: a refresh stores the
+    /// listing first, so a proxy is no longer due while its refresh still
+    /// fetches the rest (the registration, the tags).
     pub fn start(
         self: &Arc<Self>,
         state: &AppState,
         due: Vec<Repository>,
+        holding: &[i64],
         principal: &Principal,
         lower: &str,
     ) -> bool {
-        let mut refreshing = false;
+        let mut refreshing = {
+            let seen = self.seen();
+            holding
+                .iter()
+                .any(|&id| matches!(seen.get(&(id, lower.to_string())), Some(None)))
+        };
         for proxy in due {
             let key = (proxy.id, lower.to_string());
             let permit = {
