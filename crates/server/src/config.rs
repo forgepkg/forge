@@ -308,8 +308,8 @@ pub struct S3Config {
     pub multipart_threshold: u64,
     /// Conditional-write dedup PUTs (`If-None-Match: *`): `auto` | `on` | `off`.
     /// `auto` (default) tries the conditional PUT and permanently falls back to
-    /// HEAD-then-PUT if the backend rejects it with `NotImplemented` (versitygw
-    /// does); `on` forces conditional (real AWS S3/MinIO); `off` keeps
+    /// HEAD-then-PUT if the backend rejects it with `NotImplemented`; `on`
+    /// forces conditional (AWS S3, MinIO and versitygw support it); `off` keeps
     /// HEAD-then-PUT. Pure optimization — behavior is identical either way.
     #[serde(default)]
     pub conditional_writes: ConditionalWritesMode,

@@ -5,7 +5,8 @@
 //! The fake is a minimal HTTP/1.1 responder: it records every request (method +
 //! whether `If-None-Match` was sent), answers from a per-test script keyed on
 //! the request shape, and closes the connection after each response so the SDK
-//! never pipelines.
+//! never pipelines. It can also hang up instead of answering
+//! ([`HANG_UP`]).
 
 use std::sync::{Arc, Mutex};
 
@@ -25,23 +26,39 @@ struct Seen {
 struct Resp {
     status: u16,
     code: Option<&'static str>,
+    /// Instead of answering, reset the connection right after the request
+    /// head, without reading the body.
+    hang_up: bool,
 }
 
 const OK: Resp = Resp {
     status: 200,
     code: None,
+    hang_up: false,
 };
 const NOT_FOUND: Resp = Resp {
     status: 404,
     code: Some("NoSuchKey"),
+    hang_up: false,
 };
 const PRECONDITION_FAILED: Resp = Resp {
     status: 412,
     code: Some("PreconditionFailed"),
+    hang_up: false,
 };
 const NOT_IMPLEMENTED: Resp = Resp {
     status: 501,
     code: Some("NotImplemented"),
+    hang_up: false,
+};
+/// The connection breaks while the client still sends the body: what the
+/// client sees when versitygw answers a conditional PUT of an existing key
+/// with `412` before it reads the body and closes the connection (the client
+/// gets `BrokenPipe` or a reset instead of the answer).
+const HANG_UP: Resp = Resp {
+    status: 0,
+    code: None,
+    hang_up: true,
 };
 
 /// Spawn the fake S3. `script` maps each observed request to a response.
@@ -78,6 +95,19 @@ where
                     }
                 };
                 let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let req = Seen {
+                    method: head.split_whitespace().next().unwrap_or("").to_string(),
+                    conditional: header(&head, "if-none-match").is_some(),
+                };
+                let resp = script(&req);
+                let is_head = req.method == "HEAD";
+                log.lock().unwrap().push(req);
+                if resp.hang_up {
+                    // A zero linger makes dropping the socket send a reset.
+                    let _ = sock.set_zero_linger();
+                    return;
+                }
+
                 let content_length = header(&head, "content-length")
                     .and_then(|v| v.parse::<usize>().ok())
                     .unwrap_or(0);
@@ -89,14 +119,6 @@ where
                     };
                     have += n;
                 }
-
-                let req = Seen {
-                    method: head.split_whitespace().next().unwrap_or("").to_string(),
-                    conditional: header(&head, "if-none-match").is_some(),
-                };
-                let resp = script(&req);
-                let is_head = req.method == "HEAD";
-                log.lock().unwrap().push(req);
 
                 let body = match resp.code {
                     // HEAD responses carry no body even on errors.
@@ -204,9 +226,10 @@ async fn conditional_2xx_uploads_in_one_round_trip() {
     assert!(seen[0].conditional);
 }
 
-/// `auto` against a versitygw-shaped backend (501 NotImplemented for the
-/// conditional header): the put falls back to HEAD-then-PUT, still succeeds,
-/// and the verdict is latched — the next put never tries the header again.
+/// `auto` against a backend without conditional writes (501 NotImplemented
+/// for the conditional header): the put falls back to HEAD-then-PUT, still
+/// succeeds, and the verdict is latched — the next put never tries the header
+/// again.
 #[tokio::test]
 async fn auto_falls_back_on_not_implemented_and_latches() {
     let (endpoint, seen) = spawn_fake_s3(|req| match (req.method.as_str(), req.conditional) {
@@ -308,4 +331,92 @@ async fn on_surfaces_not_implemented() {
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1, "no fallback in `on` mode: {seen:?}");
     assert!(seen[0].conditional);
+}
+
+/// A 1 MiB body, large enough that the client is still sending it when the
+/// fake hangs up (the size of the re-upload that failed in CI's raw-e2e).
+async fn large_body_file() -> tempfile::NamedTempFile {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    tokio::fs::write(tmp.path(), vec![0x5a; 1024 * 1024])
+        .await
+        .unwrap();
+    tmp
+}
+
+/// The request shapes seen, as (method, conditional).
+fn shapes(seen: &[Seen]) -> Vec<(&str, bool)> {
+    seen.iter()
+        .map(|r| (r.method.as_str(), r.conditional))
+        .collect()
+}
+
+/// A conditional PUT whose connection breaks while the body is sent (versitygw
+/// answering 412 before it reads the body) is settled by HEAD-then-PUT: the
+/// HEAD finds the object, so it is a dedup hit, not an error. The fallback is
+/// not latched: the next put tries the conditional PUT again.
+#[tokio::test]
+async fn a_conditional_put_that_loses_its_connection_is_settled_by_head() {
+    let (endpoint, seen) = spawn_fake_s3(|req| match (req.method.as_str(), req.conditional) {
+        ("PUT", true) => HANG_UP,
+        _ => OK,
+    })
+    .await;
+    let s = store(&endpoint, ConditionalWrites::Auto);
+    let tmp = large_body_file().await;
+
+    let uploaded = s.put_if_absent("k/lost", tmp.path()).await.unwrap();
+    assert!(
+        !uploaded,
+        "HEAD 200 after the lost connection is the dedup hit"
+    );
+    let attempts = {
+        let seen = seen.lock().unwrap();
+        let shape = shapes(&seen);
+        // The SDK retries the conditional PUT itself before giving up.
+        let attempts = shape.iter().take_while(|r| **r == ("PUT", true)).count();
+        assert!(attempts >= 1, "{shape:?}");
+        assert_eq!(
+            shape[attempts..],
+            [("HEAD", false)],
+            "conditional PUT (lost) → HEAD, no plain PUT"
+        );
+        attempts
+    };
+
+    // Not latched: a lost connection says nothing about header support.
+    assert!(!s.put_if_absent("k/lost", tmp.path()).await.unwrap());
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        shapes(&seen)[attempts + 1],
+        ("PUT", true),
+        "the next put tries the conditional PUT again"
+    );
+}
+
+/// When the HEAD after a lost connection finds no object, the plain PUT
+/// uploads it — in `on` mode too: a lost connection is no unsupported header,
+/// which `on` would surface.
+#[tokio::test]
+async fn on_settles_a_lost_connection_with_head_then_put() {
+    let (endpoint, seen) = spawn_fake_s3(|req| match (req.method.as_str(), req.conditional) {
+        ("PUT", true) => HANG_UP,
+        ("HEAD", _) => NOT_FOUND,
+        _ => OK,
+    })
+    .await;
+    let s = store(&endpoint, ConditionalWrites::On);
+    let tmp = large_body_file().await;
+
+    let uploaded = s.put_if_absent("k/lost-absent", tmp.path()).await.unwrap();
+    assert!(uploaded, "HEAD 404 → the plain PUT uploads");
+
+    let seen = seen.lock().unwrap();
+    let shape = shapes(&seen);
+    let attempts = shape.iter().take_while(|r| **r == ("PUT", true)).count();
+    assert!(attempts >= 1, "{shape:?}");
+    assert_eq!(
+        shape[attempts..],
+        [("HEAD", false), ("PUT", false)],
+        "conditional PUT (lost) → HEAD (404) → plain PUT"
+    );
 }
