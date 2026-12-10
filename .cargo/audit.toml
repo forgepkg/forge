@@ -4,19 +4,21 @@
 # makes it unnecessary.
 [advisories]
 ignore = [
-    # rsa 0.9 Marvin timing side channel (no fixed release): a dev-dependency
-    # (forge-core, forge-server and forge-e2e tests sign test JWTs with it),
-    # and linked into forge-server by rPGP (pgp, apt's signing keys), which
-    # never signs or decrypts with RSA there: Forge's signing keys are Ed25519,
-    # generated or imported (other algorithms are refused).
+    # rsa 0.9 Marvin timing side channel, GitHub's GHSA-c38w-74pg-36hr (fixed
+    # in 0.10.0 only; rPGP, pgp, needs 0.9 up to its newest release, 0.22.0):
+    # a dev-dependency (forge-core, forge-server and forge-e2e tests sign test
+    # JWTs with it), and linked into forge-server by rPGP (apt's signing keys),
+    # which never signs or decrypts with RSA there: Forge's signing keys are
+    # Ed25519, generated or imported (other algorithms are refused).
     "RUSTSEC-2023-0071",
-    # crypto-bigint 0.5 timing variability (no fixed 0.5 release): linked by
-    # rPGP (pgp) for its NIST-curve and X448 support (elliptic-curve 0.13,
+    # crypto-bigint 0.5 timing variability (fixed in 0.7.6 only, no 0.5
+    # release; rPGP needs elliptic-curve 0.13, and so 0.5, up to pgp 0.22.0):
+    # linked by rPGP for its NIST-curve and X448 support (elliptic-curve 0.13,
     # cx448), which forge-server never uses with a secret key: apt's signing
     # keys are Ed25519 (curve25519-dalek), other algorithms are refused.
     "RUSTSEC-2026-0387",
     # curve25519-dalek 4.1 wrong scalar multiplication in its AVX-512 backend
-    # (fixed in 5.1.0 only; rPGP 0.21, pgp, needs 4.x): that backend is
+    # (fixed in 5.1.0 only; rPGP needs 4.x up to pgp 0.22.0): that backend is
     # compiled on a nightly rustc alone. Forge is built with the pinned stable
     # toolchain (rust-toolchain.toml, the Dockerfile's rust image), which
     # compiles the AVX2 and serial backends; neither is affected.
