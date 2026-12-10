@@ -7,8 +7,9 @@
       "include": ["~ALL"],
       "exclude": [
         "~DEFAULT_BRANCH",
-        "refs/heads/gh-readonly-queue/**",
-        "refs/heads/dependabot/**",
+        "refs/heads/release/**/*",
+        "refs/heads/gh-readonly-queue/**/*",
+        "refs/heads/dependabot/**/*",
         "refs/heads/cla-signatures"
       ]
     }
