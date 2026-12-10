@@ -91,8 +91,9 @@ force_path_style = true         # (default: true) required for versitygw/MinIO
 multipart_threshold = 8388608   # (default: 8 MiB) switch to multipart above this many bytes
 # Dedup PUTs with `If-None-Match: *` instead of HEAD-then-PUT: auto | on | off.
 # "auto" tries the conditional PUT and falls back to HEAD-then-PUT for the
-# process lifetime if the backend rejects it (versitygw); "on" forces it (AWS
-# S3/MinIO); "off" disables it. Pure optimization — behavior is identical.
+# process lifetime if the backend rejects it; "on" forces it (AWS S3, MinIO and
+# versitygw support it); "off" disables it. Pure optimization — behavior is
+# identical.
 conditional_writes = "auto"     # (default: "auto")
 
 # credentials = "web_identity" only.

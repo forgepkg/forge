@@ -71,9 +71,14 @@ impl S3Error {
 /// A conditional PUT (`If-None-Match: *`) folds the existence check into the
 /// upload itself: one round trip instead of HEAD + PUT, with the backend
 /// answering `412 Precondition Failed` when the object already exists (a dedup
-/// hit). Real AWS S3 and MinIO support this; versitygw answers
-/// `501 NotImplemented`. This is purely an optimization — keys are
-/// content-addressed, so observable behavior is identical on every path.
+/// hit). AWS S3, MinIO and versitygw (v1.4.1, which CI and the dev setup run)
+/// support this; a backend that does not answers `501 NotImplemented`. This is
+/// purely an optimization — keys are content-addressed, so observable
+/// behavior is identical on every path.
+///
+/// A backend may answer the `412` before it reads the body and close the
+/// connection (versitygw does), which can break the connection while the body
+/// is still being sent. Such a put is settled by HEAD-then-PUT, in every mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConditionalWrites {
     /// Try the conditional PUT; on a `NotImplemented`/501-style rejection,
@@ -464,6 +469,18 @@ impl BlobStore {
                     // backend evidently understood the header.
                     tracing::debug!(key, "conditional put conflict; retrying via HEAD-then-PUT");
                 }
+                ConditionalPut::ConnectionLost(error) => {
+                    // Most likely a dedup hit whose `412` came before the
+                    // body was read, but whether the object is there is
+                    // unknown: settle this put via the plain path, which is
+                    // safe because the content is the same (content-addressed).
+                    // No latching — the backend did understand the header.
+                    tracing::debug!(
+                        key,
+                        error,
+                        "conditional put lost its connection; settling via HEAD-then-PUT"
+                    );
+                }
             }
         }
 
@@ -485,8 +502,9 @@ impl BlobStore {
     }
 
     /// One conditional PUT attempt. Maps the interesting backend answers
-    /// (412 / NotImplemented / 409) into [`ConditionalPut`]; anything else is
-    /// a real error. Boxed, like [`Self::put_if_absent`].
+    /// (412 / NotImplemented / 409) and a connection lost while the request
+    /// was sent into [`ConditionalPut`]; anything else is a real error. Boxed,
+    /// like [`Self::put_if_absent`].
     fn put_conditional<'a>(
         &'a self,
         key: &'a str,
@@ -511,6 +529,14 @@ impl BlobStore {
             .send()
             .instrument(call.span())
             .await;
+        if let Err(e) = &result {
+            if connection_lost(e) {
+                // Left out of the breaker: the HEAD that settles this put
+                // next tells it whether S3 answers.
+                call.finish(s3_outcome(&result));
+                return Ok(ConditionalPut::ConnectionLost(format!("{e:?}")));
+            }
+        }
         self.observe(call, &result);
         match result {
             Ok(_) => Ok(ConditionalPut::Uploaded),
@@ -932,12 +958,16 @@ enum ConditionalPut {
     /// 412 Precondition Failed — a (byte-identical) object already exists:
     /// the dedup hit, learned without a HEAD.
     AlreadyPresent,
-    /// 501 NotImplemented — the backend (e.g. versitygw) does not support the
-    /// conditional header. Carries the underlying error for `on` mode.
+    /// 501 NotImplemented — the backend does not support the conditional
+    /// header. Carries the underlying error for `on` mode.
     Unsupported(S3Error),
     /// 409 ConditionalRequestConflict — a concurrent conditional write to the
     /// same key is in flight (AWS-only, transient).
     Conflict,
+    /// The connection broke while the request was sent ([`connection_lost`]),
+    /// so whether the object exists is unknown. Carries the error, for the
+    /// log.
+    ConnectionLost(String),
 }
 
 /// Classification of a failed conditional PUT, derived from the SDK error's
@@ -962,6 +992,45 @@ fn classify_conditional_put_error(msg: &str) -> CondPutError {
     } else {
         CondPutError::Other
     }
+}
+
+/// Whether a conditional PUT failed because the connection broke while the
+/// request was sent: a dispatch failure caused by `BrokenPipe`, a connection
+/// reset or an aborted connection.
+///
+/// A backend that answers `412` before it reads the body and closes the
+/// connection (versitygw does) makes the write of the rest of the body fail,
+/// and hyper reports that instead of the answer:
+/// `DispatchFailure(… hyper::Error(BodyWrite, Os { kind: BrokenPipe, .. }) …)`.
+/// A connection that could not be made at all (refused, a timeout) is not
+/// lost: the put stays an error.
+fn connection_lost<E>(e: &SdkError<E, HttpResponse>) -> bool {
+    if credentials::failure(e).is_some() {
+        return false;
+    }
+    let SdkError::DispatchFailure(dispatch) = e else {
+        return false;
+    };
+    if !dispatch.is_io() {
+        return false;
+    }
+    let mut next: Option<&(dyn std::error::Error + 'static)> = dispatch
+        .as_connector_error()
+        .map(|c| c as &(dyn std::error::Error + 'static));
+    while let Some(err) = next {
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+            ) {
+                return true;
+            }
+        }
+        next = err.source();
+    }
+    false
 }
 
 /// Whether an SDK error debug rendering mentions the given HTTP status, in
@@ -1192,7 +1261,7 @@ mod tests {
 
     #[test]
     fn classifies_not_implemented() {
-        // What versitygw answers for `If-None-Match`.
+        // What a backend without conditional writes answers.
         assert_eq!(
             classify_conditional_put_error("ServiceError { code: \"NotImplemented\" }"),
             CondPutError::NotImplemented
@@ -1229,5 +1298,90 @@ mod tests {
             classify_conditional_put_error("ServiceError { code: \"AccessDenied\", status: 403 }"),
             CondPutError::Other
         );
+    }
+
+    /// An error that names its cause, like hyper's and hyper-util's.
+    #[derive(Debug)]
+    struct Caused(&'static str, Box<dyn std::error::Error + Send + Sync>);
+
+    impl std::fmt::Display for Caused {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for Caused {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&*self.1)
+        }
+    }
+
+    /// A conditional PUT that failed at dispatch with `connector`.
+    fn dispatch_failure(
+        connector: aws_sdk_s3::error::ConnectorError,
+    ) -> SdkError<aws_sdk_s3::operation::put_object::PutObjectError, HttpResponse> {
+        SdkError::dispatch_failure(connector)
+    }
+
+    /// The I/O error `kind` as the SDK's hyper client reports it:
+    /// `ConnectorError { kind: Io, source: hyper_util::…::Error(SendRequest,
+    /// hyper::Error(BodyWrite, Os { kind, .. })) }`.
+    fn hyper_io_failure(kind: std::io::ErrorKind) -> aws_sdk_s3::error::ConnectorError {
+        aws_sdk_s3::error::ConnectorError::io(Box::new(Caused(
+            "client error (SendRequest)",
+            Box::new(Caused(
+                "error writing a body to connection",
+                Box::new(std::io::Error::from(kind)),
+            )),
+        )))
+    }
+
+    #[test]
+    fn a_connection_broken_while_sending_is_lost() {
+        use std::io::ErrorKind;
+        // `BrokenPipe` is what CI's raw-e2e hit, when versitygw answered the
+        // conditional PUT with 412 before it read the body.
+        for kind in [
+            ErrorKind::BrokenPipe,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+        ] {
+            assert!(
+                connection_lost(&dispatch_failure(hyper_io_failure(kind))),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_connection_never_made_is_not_lost() {
+        use aws_sdk_s3::error::ConnectorError;
+        use std::io::ErrorKind;
+        // S3 down: the put stays an error, as before.
+        assert!(!connection_lost(&dispatch_failure(hyper_io_failure(
+            ErrorKind::ConnectionRefused
+        ))));
+        assert!(!connection_lost(&dispatch_failure(
+            ConnectorError::timeout(Box::new(std::io::Error::from(ErrorKind::TimedOut)))
+        )));
+        // Only what the SDK classifies as I/O counts.
+        assert!(!connection_lost(&dispatch_failure(ConnectorError::other(
+            Box::new(std::io::Error::from(ErrorKind::BrokenPipe)),
+            None
+        ))));
+        // An answer is never a lost connection, whatever its status.
+        let answered: SdkError<aws_sdk_s3::operation::put_object::PutObjectError, HttpResponse> =
+            SdkError::service_error(
+                aws_sdk_s3::operation::put_object::PutObjectError::generic(
+                    aws_sdk_s3::error::ErrorMetadata::builder()
+                        .code("PreconditionFailed")
+                        .build(),
+                ),
+                HttpResponse::new(
+                    412.try_into().unwrap(),
+                    aws_sdk_s3::primitives::SdkBody::empty(),
+                ),
+            );
+        assert!(!connection_lost(&answered));
     }
 }
