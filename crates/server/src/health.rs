@@ -14,6 +14,12 @@
 //!
 //! All are unauthenticated and reveal nothing beyond check names and the
 //! build identity.
+//!
+//! While the server starts (migrations, the startup checks), the listener is
+//! already bound and [`starting_router`] answers it: `/healthz` 200, so a
+//! startup or liveness probe does not kill a pod in the middle of a long
+//! migration, `/readyz` and every other path 503 with `Retry-After`, so no
+//! traffic is routed to it yet (#825).
 
 use std::time::Duration;
 
@@ -34,6 +40,24 @@ pub fn health_router() -> Router<AppState> {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/version", get(version))
+}
+
+/// Router that answers while the server starts, before [`health_router`]'s
+/// state exists: alive, not ready.
+pub fn starting_router() -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/version", get(version))
+        .fallback(starting)
+}
+
+async fn starting() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(axum::http::header::RETRY_AFTER, "5")],
+        Json(json!({ "status": "starting" })),
+    )
+        .into_response()
 }
 
 async fn version() -> Response {
@@ -85,4 +109,45 @@ async fn readyz(State(state): State<AppState>) -> Response {
         })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    async fn get_status(path: &str) -> (StatusCode, Option<String>, String) {
+        let response = starting_router()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .map(|v| v.to_str().unwrap().to_string());
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        (
+            status,
+            retry_after,
+            String::from_utf8(body.to_vec()).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_starting_server_is_alive_and_not_ready() {
+        assert_eq!(get_status("/healthz").await.0, StatusCode::OK);
+        assert_eq!(get_status("/version").await.0, StatusCode::OK);
+        for path in ["/readyz", "/v2/", "/repository/nuget/index.json", "/"] {
+            let (status, retry_after, body) = get_status(path).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            assert_eq!(retry_after.as_deref(), Some("5"), "{path}");
+            assert_eq!(body, r#"{"status":"starting"}"#, "{path}");
+        }
+    }
 }

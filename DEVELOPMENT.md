@@ -326,7 +326,9 @@ with `FORGE_*` env vars using **double-underscore** nesting, e.g.
 only when PostgreSQL and the object store answer within 3 s (503 with
 `{"checks":{"database":…,"object_store":…}}` otherwise). With `[blob_cache]`
 an unreachable object store is not a failure: 200 with `"status":"degraded"`
-and `"object_store":"degraded"`. The server handles
+and `"object_store":"degraded"`. While the server starts (migrations, the
+startup checks) it already listens: `/healthz` answers 200, `/readyz` and
+every other path 503 `{"status":"starting"}`. The server handles
 SIGTERM (as sent by `docker stop` / Kubernetes): it stops accepting
 connections, drains in-flight requests, then stops the background workers.
 

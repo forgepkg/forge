@@ -259,9 +259,9 @@ lifecycle:
     sleep:
       seconds: 10
 
-# Forge listens only after migrations and the startup checks, which can take a
-# while on the first start of a new version: up to five minutes here before
-# the liveness probe takes over.
+# Forge binds its port first: /healthz answers while migrations and the
+# startup checks run (/readyz 503 until they are done), so a long migration on
+# the first start of a new version is not killed.
 startupProbe:
   httpGet:
     path: /healthz

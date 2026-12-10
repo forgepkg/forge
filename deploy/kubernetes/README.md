@@ -121,8 +121,10 @@ adjust:
 
 Points that matter on Kubernetes:
 
-- **Probes.** A startup probe gives migrations up to five minutes on the first
-  start of a new version before the liveness probe takes over.
+- **Probes.** `/healthz` answers as soon as the port is bound, also while
+  the first start of a new version migrates the database, and `/readyz`
+  answers 503 until the start is done, so a long migration is neither killed
+  nor sent traffic.
 - **Rolling updates.** `maxUnavailable: 0`, a 10 s `preStop` sleep so the
   Service stops routing before Forge stops accepting connections, and a
   300 s termination grace period for in-flight downloads. Do not roll back to
