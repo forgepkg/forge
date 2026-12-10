@@ -972,7 +972,7 @@ backups, upgrades) follow [docs/deployment.md](docs/deployment.md).
 
 ## CI and the merge queue
 
-CI (`.github/workflows/ci.yml`) has the jobs `fmt`, `clippy`, `audit`,
+CI (`.github/workflows/ci.yml`) has the jobs `fmt`, `clippy`,
 `test`, `docker`, `kubernetes`, `web`, `oci-e2e`, `raw-e2e`, `apt-e2e` and `npm-e2e`, and the slow
 `e2e` and `web-e2e`, which pull requests skip: those two run in the merge
 queue and on every push to `main`. It runs on pull requests that target
@@ -1008,15 +1008,14 @@ It sorts the change into groups of paths:
 | Rust | `crates/`, `xtask/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/` (but `audit.toml`), `migrations/`, `.sqlx/`, `fixtures/`; the files the code or its tests read from outside the crates: `web/index.html`, `docker/forge.docker.toml`; and the scripts the jobs run: `test-parallel.sh`, `test-timings-runner.sh`, `test-timings-summary.sh`, `oci-e2e.sh`, `raw-e2e.sh`, `apt-e2e.sh`, `npm-e2e.sh` | `fmt`, `clippy`, `test`, `oci-e2e`, `raw-e2e`, `apt-e2e`, `npm-e2e`, `e2e`, `web-e2e` |
 | Changelog | `docs/`, `README.md`, `CHANGELOG.md`, `deploy/`: the changelog fragments and the documentation site's pages, whose links `fmt` checks | `fmt` |
 | Release | what xtask's tests read from outside `xtask/`: the version lines `cargo xtask release` sets (`web/package.json`, `deploy/kubernetes/base/kustomization.yaml`, `deploy/helm/forge/Chart.yaml`) and `release-channels.sh` | `fmt` (which runs xtask's tests) |
-| Audit | `Cargo.lock`, `.cargo/audit.toml` | `audit` |
 | Web | `web/` | `web`, `web-e2e` |
 | Image | `Dockerfile`, `.dockerignore`, `docker/`, `LICENSE`, every `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/` (but `audit.toml`), `web/package.json`, `web/pnpm-lock.yaml`, `web/pnpm-workspace.yaml`, `web/.npmrc`; and what the smoke test reads: `image-smoke.sh`, `fixtures/nuget/sample.lib.1.0.0.nupkg` | `docker` (`docker-platform`) |
 | Kubernetes | `deploy/` (the manifests and the chart), and what the digest-pin check reads besides: every Dockerfile, `.github/workflows/`, and the job's scripts (`image-pin-check.sh`, `kustomize-check.sh`, `helm-check.sh`) | `kubernetes` |
 
 A change to `ci-changes.sh` counts for every group. A change to `ci.yml`
 counts for the groups whose jobs it changes (#365): `fmt` is in Changelog;
-`clippy`, `test`, `oci-e2e`, `raw-e2e`, `apt-e2e`, `npm-e2e` and `e2e` in Rust; `audit`
-in Audit; `web` and `web-e2e` in Web; `docker` and `docker-platform` in
+`clippy`, `test`, `oci-e2e`, `raw-e2e`, `apt-e2e`, `npm-e2e` and `e2e` in Rust;
+`web` and `web-e2e` in Web; `docker` and `docker-platform` in
 Image and `kubernetes` in Kubernetes. A change outside the jobs (the triggers, the settings, the
 `changes` job) or to a job missing from `CI_JOB_GROUP` in `ci-changes.sh`
 counts for every group; blank and comment lines count for none. The
@@ -1030,19 +1029,22 @@ tests read from outside the crates belongs in the Rust group, one only
 xtask's tests read in the Release group: add a new one to `ci-changes.sh`.
 A new job of `ci.yml` goes in `CI_JOB_GROUP` too.
 
-The `audit` job runs `cargo audit` only for a change to `Cargo.lock` or
-`.cargo/audit.toml`: every change to a `Cargo.toml` that adds or updates a
-dependency changes the lockfile, and the lockfile is all the job reads. A
-RustSec advisory published for a dependency no change touches is caught by
-the `Audit` workflow (`.github/workflows/audit.yml`) instead, so it does not
-fail an unrelated pull request: it audits `main` every day at 9:00 Berlin
-time, and on demand (**Actions → Audit → Run workflow**). GitHub notifies the
-user who created the workflow, or who last changed its `cron` line, of a
-failed scheduled run, on github.com and by email as their notification
-settings for Actions say; to receive them yourself, disable and re-enable the
-workflow (**Actions → Audit → ⋯**). Fix a failure as in CI: update the crate
-(`cargo update -p <crate>`), or accept the advisory in `.cargo/audit.toml`
-with a one-line rationale.
+CI does not run `cargo audit`: not on a pull request, not in the merge queue,
+and the release gate does not require it. A RustSec advisory can be published
+any day, mostly for a dependency no change touches, and would fail whichever
+pull request ran the check next. The `Audit` workflow
+(`.github/workflows/audit.yml`) runs it instead: it audits the `Cargo.lock`
+of `main` every day at 9:00 Berlin time, and on demand (**Actions → Audit →
+Run workflow**). GitHub notifies the user who created the workflow, or who
+last changed its `cron` line, of a failed scheduled run, on github.com and by
+email as their notification settings for Actions say; to receive them
+yourself, disable and re-enable the workflow (**Actions → Audit → ⋯**). Fix a
+failure in a pull request of its own: update the crate (`cargo update -p
+<crate>`), or accept the advisory in `.cargo/audit.toml` with a one-line
+rationale. To check the fix before it merges, run `cargo audit` locally
+(`cargo install cargo-audit --locked`), or run the workflow on the pull
+request's branch (**Run workflow → Use workflow from**). Before a release,
+look at the latest run: the release workflow does not wait for it.
 
 The image is built only when its own inputs change: clippy, test and web
 compile the Rust code and the SPA of every other change. A change that breaks
@@ -1060,7 +1062,7 @@ To turn it on, edit the ruleset (or branch protection rule) of `main`:
 
 1. Enable **Require merge queue**. Keep its **status check timeout** above
    the run time of `e2e` and `web-e2e` (60 minutes by default).
-2. Under **Require status checks to pass**, require `fmt`, `clippy`, `audit`,
+2. Under **Require status checks to pass**, require `fmt`, `clippy`,
    `test`, `docker`, `kubernetes`, `web`, `oci-e2e`, `raw-e2e`, `apt-e2e`, `npm-e2e`,
    `e2e` and `web-e2e` from GitHub Actions: every job of `ci.yml` but
    `changes`, the jobs the release workflow requires of the tagged commit
