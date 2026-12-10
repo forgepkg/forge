@@ -269,7 +269,7 @@ pub fn issue(keys: &TokenKeys, claims: &Claims) -> Result<String, jsonwebtoken::
     jsonwebtoken::encode(
         &Header::new(Algorithm::HS256),
         claims,
-        &EncodingKey::from_secret(&keys.current()[0]),
+        &EncodingKey::from_secret(&keys.current()[0])?,
     )
 }
 
@@ -282,7 +282,8 @@ pub fn verify(keys: &TokenKeys, token: &str, issuer: &str, audience: &str) -> Op
     validation.validate_nbf = true;
     validation.leeway = 30;
     keys.current().iter().find_map(|key| {
-        jsonwebtoken::decode::<Claims>(token, &DecodingKey::from_secret(key), &validation)
+        let key = DecodingKey::from_secret(key).ok()?;
+        jsonwebtoken::decode::<Claims>(token, &key, &validation)
             .ok()
             .map(|data| data.claims)
     })
