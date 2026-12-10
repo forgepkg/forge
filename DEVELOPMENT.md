@@ -1091,10 +1091,11 @@ The ruleset that enforces it is `.github/rulesets/merge-into-main-only.json`;
 import it under **Settings → Rules → Rulesets → New ruleset → Import a
 ruleset**. GitHub has no rule that limits the branches a pull request may
 merge into, so the ruleset requires a status check that nothing reports,
-`merge into main only`, on every branch except `main`, the merge queue's
-`gh-readonly-queue/` branches, Dependabot's, and `cla-signatures`, where the
-`CLA` workflow (`.github/workflows/cla.yml`) commits the contributors'
-signatures:
+`merge into main only`, on every branch except `main`, the maintenance
+branches `release/<major>.<minor>` (a backport merges into one), the merge
+queue's `gh-readonly-queue/` branches, Dependabot's, and `cla-signatures`,
+where the `CLA` workflow (`.github/workflows/cla.yml`) commits the
+contributors' signatures:
 
 - A pull request into any of those branches shows `merge into main only` as
   expected, and its merge button stays blocked; auto-merge enabled on it does
@@ -1108,6 +1109,16 @@ signatures:
   into another branch, but only by ticking **Merge without waiting for
   requirements to be met (bypass rules)**. A GitHub App pushing with its own
   token has to be added to the bypass list.
+- The ruleset's exclusions end in `/**/*`, not `/**`. GitHub matches a
+  pattern as Ruby's `File.fnmatch` with `FNM_PATHNAME` does, where a
+  trailing `**` matches a single path segment: `refs/heads/dependabot/**`
+  leaves out `dependabot/x` but not `dependabot/cargo/serde-1.0.0`, and
+  every Dependabot branch is nested like that. The ruleset then guards
+  Dependabot's branches, Dependabot cannot rebase its pull requests (it
+  comments that the branch is protected), and one that conflicts with
+  `main` stays that way. `gh api
+  repos/forgepkg/forge/rules/branches/<branch>` lists the rules that apply
+  to a branch.
 
 CI runs only on pull requests that target `main` (or a maintenance branch),
 so a stacked pull request runs none, and a fix merged up a stack does not
