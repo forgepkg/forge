@@ -6,10 +6,7 @@ import {
   useRetentionSettings,
   useUpdateRetentionSettings,
 } from '~/queries/useSettings'
-import {
-  intervalFromSeconds,
-  type IntervalUnit,
-} from '~/components/RetentionPolicyForm'
+import { intervalFromSeconds, UNIT_SECONDS, type IntervalUnit } from '~/lib/duration'
 import {
   Button,
   Checkbox,
@@ -35,13 +32,6 @@ const DESCRIPTION =
 function describeDuration(seconds: number): string {
   const { value, unit } = intervalFromSeconds(seconds)
   return `${value} ${value === '1' ? unit.slice(0, -1) : unit}`
-}
-
-const UNIT_SECONDS: Record<IntervalUnit, number> = {
-  days: 86400,
-  hours: 3600,
-  minutes: 60,
-  seconds: 1,
 }
 
 /**

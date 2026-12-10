@@ -662,9 +662,10 @@ describe('admin repositories', () => {
     expect(puts).toEqual([])
 
     await user.type(screen.getByLabelText('Override 2 pattern'), 'Risky.*')
-    const delay = screen.getByLabelText('Override 2 delay (seconds)')
+    const delay = screen.getByLabelText('Override 2 delay')
     await user.clear(delay)
-    await user.type(delay, '1209600')
+    await user.type(delay, '14')
+    expect(screen.getByLabelText('Override 2 delay unit')).toHaveValue('days')
     await user.click(screen.getByRole('button', { name: 'Move override 2 up' }))
     await user.click(screen.getByRole('button', { name: 'Save changes' }))
     await waitFor(() => expect(puts).toHaveLength(1))

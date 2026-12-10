@@ -22,6 +22,8 @@ import {
   TextField,
   type IconName,
 } from '~/components/ui'
+import { formatDelay } from '~/components/DelayBadge'
+import { intervalFromSeconds, UNIT_SECONDS, type IntervalUnit } from '~/lib/duration'
 
 /**
  * Shared repository create/edit form. Kind-conditional fields:
@@ -30,7 +32,8 @@ import {
  *                 + `latest_mutable` (docker), and the upload limit
  *                 (`max_upload_bytes`, entered in MiB; empty = the format's
  *                 default)
- *  - **proxy**  → `remote_url`, `package_delay_seconds` and its ordered
+ *  - **proxy**  → `remote_url`, `package_delay_seconds` (entered as a
+ *                 number and a unit) and its ordered
  *                 `package_delay_overrides` (by content selector or by
  *                 pattern; not docker, raw or apt),
  *                 metadata/not-found TTLs, and **write-only** upstream creds
@@ -211,7 +214,9 @@ export interface RepoFormValues {
   /** Comma- or newline-separated id prefixes (group). */
   reserved_prefixes: string
   remote_url: string
-  package_delay_seconds: string
+  /** Proxy: the package delay in `package_delay_unit`, as typed; blank = none. */
+  package_delay: string
+  package_delay_unit: IntervalUnit
   /** Proxy with a package delay: packages with another delay, in order. */
   package_delay_overrides: DelayOverrideDraft[]
   upstream_username: string
@@ -247,26 +252,68 @@ export interface DelayOverrideDraft {
   by: 'selector' | 'pattern'
   /** The selector's name, or the glob. */
   value: string
-  /** The delay of the packages it matches, in seconds, as typed. */
-  delay_seconds: string
+  /** The delay of the packages it matches, in `unit`, as typed. */
+  delay: string
+  unit: IntervalUnit
 }
 
 /** The longest package delay the server accepts: a year. */
 export const MAX_PACKAGE_DELAY_SECONDS = 365 * 24 * 60 * 60
 
+/**
+ * A stored delay as the form shows it: in the largest unit that holds it
+ * exactly (`604800` is 7 days), and none in days, the unit a cooldown is
+ * usually set in.
+ */
+function delayDraft(seconds: number): { value: string; unit: IntervalUnit } {
+  return seconds === 0 ? { value: '0', unit: 'days' } : intervalFromSeconds(seconds)
+}
+
+/** A delay as typed, in seconds; blank (or not a number) is none. */
+function delaySecondsOf(amount: string, unit: IntervalUnit): number {
+  return Number(amount) * UNIT_SECONDS[unit] || 0
+}
+
+/** Whether a delay as typed is a whole number of its unit, from none up to a year. */
+function isDelayInRange(amount: string, unit: IntervalUnit): boolean {
+  const n = Number(amount)
+  return (
+    amount.trim() !== '' &&
+    Number.isInteger(n) &&
+    n >= 0 &&
+    n * UNIT_SECONDS[unit] <= MAX_PACKAGE_DELAY_SECONDS
+  )
+}
+
+const DELAY_RANGE_ERROR = 'A whole number from 0 (no delay) up to a year (365 days).'
+
+/** The units a package delay is entered in, the usual one first. */
+const DELAY_UNIT_OPTIONS = (
+  <>
+    <option value="days">Days</option>
+    <option value="hours">Hours</option>
+    <option value="minutes">Minutes</option>
+    <option value="seconds">Seconds</option>
+  </>
+)
+
 /** The overrides of a stored repository as drafts. */
 function overrideDrafts(overrides: PackageDelayOverride[] | undefined): DelayOverrideDraft[] {
-  return (overrides ?? []).map((o) => ({
-    by: o.selector != null ? 'selector' : 'pattern',
-    value: o.selector ?? o.pattern ?? '',
-    delay_seconds: String(o.delay_seconds),
-  }))
+  return (overrides ?? []).map((o) => {
+    const { value: delay, unit } = delayDraft(o.delay_seconds)
+    return {
+      by: o.selector != null ? 'selector' : 'pattern',
+      value: o.selector ?? o.pattern ?? '',
+      delay,
+      unit,
+    }
+  })
 }
 
 /** The drafts as the API takes them. */
 export function toOverrides(drafts: DelayOverrideDraft[]): PackageDelayOverride[] {
   return drafts.map((d) => {
-    const delay_seconds = Number(d.delay_seconds) || 0
+    const delay_seconds = delaySecondsOf(d.delay, d.unit)
     return d.by === 'selector'
       ? { selector: d.value.trim(), delay_seconds }
       : { pattern: d.value.trim(), delay_seconds }
@@ -299,6 +346,7 @@ export interface RepositoryFormProps {
 }
 
 function seed(existing?: RepoView): RepoFormValues {
+  const delay = delayDraft(existing?.package_delay_seconds ?? 0)
   return {
     name: existing?.name ?? '',
     format: existing?.format ?? 'nuget',
@@ -308,7 +356,8 @@ function seed(existing?: RepoView): RepoFormValues {
     prefer_hosted: existing?.prefer_hosted ?? true,
     reserved_prefixes: (existing?.reserved_prefixes ?? []).join(', '),
     remote_url: existing?.remote_url ?? '',
-    package_delay_seconds: String(existing?.package_delay_seconds ?? 0),
+    package_delay: delay.value,
+    package_delay_unit: delay.unit,
     package_delay_overrides: overrideDrafts(existing?.package_delay_overrides),
     upstream_username: existing?.upstream_username ?? '',
     // Never seed the password — it is write-only and redacted on read.
@@ -441,24 +490,20 @@ export function RepositoryForm({
       values.format !== DOCKER_FORMAT.id &&
       values.format !== RAW_FORMAT.id
     ) {
-      const delay = Number(values.package_delay_seconds)
-      if (!Number.isFinite(delay) || delay < 0) {
-        next.package_delay_seconds = 'Delay must be a non-negative number.'
+      // Blank is no delay, as it always was; an override's delay is required.
+      if (
+        values.package_delay.trim() !== '' &&
+        !isDelayInRange(values.package_delay, values.package_delay_unit)
+      ) {
+        next.package_delay = DELAY_RANGE_ERROR
       }
       values.package_delay_overrides.forEach((o, i) => {
         if (o.value.trim() === '') {
           next[`override:${i}`] =
             o.by === 'selector' ? 'Choose a content selector.' : 'Enter a pattern, e.g. Microsoft.*'
         }
-        const seconds = Number(o.delay_seconds)
-        if (
-          o.delay_seconds.trim() === '' ||
-          !Number.isInteger(seconds) ||
-          seconds < 0 ||
-          seconds > MAX_PACKAGE_DELAY_SECONDS
-        ) {
-          next[`override-delay:${i}`] =
-            `A whole number of seconds from 0 (no delay) to ${MAX_PACKAGE_DELAY_SECONDS} (a year).`
+        if (!isDelayInRange(o.delay, o.unit)) {
+          next[`override-delay:${i}`] = DELAY_RANGE_ERROR
         }
       })
     }
@@ -564,7 +609,8 @@ export function RepositoryForm({
         {
           by: selectors && selectors.length > 0 ? 'selector' : 'pattern',
           value: '',
-          delay_seconds: '0',
+          delay: '0',
+          unit: 'days',
         },
       ],
     }))
@@ -1013,16 +1059,26 @@ export function RepositoryForm({
           description="A dependency cooldown: new upstream releases are held back for a while, so a compromised release is noticed before your builds take it."
         >
           <div className="fg-form">
-            <TextField
-              label="Package delay (seconds)"
-              type="number"
-              mono
-              min={0}
-              value={values.package_delay_seconds}
-              onChange={(e) => set('package_delay_seconds', e.target.value)}
-              error={announced(errors.package_delay_seconds)}
-              description="New upstream releases stay hidden for this long after the upstream published them (or, when the upstream does not say when, after this proxy first saw them). Older versions are served at once. A package an override below matches has its delay instead."
-            />
+            <div className="fg-fieldrow">
+              <TextField
+                label="Delay"
+                type="number"
+                mono
+                min={0}
+                value={values.package_delay}
+                onChange={(e) => set('package_delay', e.target.value)}
+                error={announced(errors.package_delay)}
+                description="New upstream releases stay hidden for this long after the upstream published them (or, when the upstream does not say when, after this proxy first saw them). Older versions are served at once. A package an override below matches has its delay instead. Up to a year; 0 for none."
+              />
+              <SelectField
+                label="Delay unit"
+                className="w-40 flex-none"
+                value={values.package_delay_unit}
+                onChange={(e) => set('package_delay_unit', e.target.value as IntervalUnit)}
+              >
+                {DELAY_UNIT_OPTIONS}
+              </SelectField>
+            </div>
             <Fieldset
               legend="Overrides"
               description="Packages with another delay: none for trusted publishers (0), or a longer one. The first override that matches a package decides; a package no override matches keeps the delay above. A single version can also be released early, from its package's page."
@@ -1086,14 +1142,22 @@ export function RepositoryForm({
                         />
                       )}
                       <TextField
-                        label={`Override ${n} delay (seconds)`}
+                        label={`Override ${n} delay`}
                         type="number"
                         mono
                         min={0}
-                        value={o.delay_seconds}
-                        onChange={(e) => setOverride(i, { delay_seconds: e.target.value })}
+                        value={o.delay}
+                        onChange={(e) => setOverride(i, { delay: e.target.value })}
                         error={announced(errors[`override-delay:${i}`])}
                       />
+                      <SelectField
+                        label={`Override ${n} delay unit`}
+                        className="w-40 flex-none"
+                        value={o.unit}
+                        onChange={(e) => setOverride(i, { unit: e.target.value as IntervalUnit })}
+                      >
+                        {DELAY_UNIT_OPTIONS}
+                      </SelectField>
                     </div>
                     <div className="flex gap-1 pt-6">
                       <Button
@@ -1281,13 +1345,6 @@ function hostOf(url: string): string {
   }
 }
 
-/** A duration in seconds the short way: `48 h`, `30 min`, `90 s`. */
-function shortDuration(seconds: number): string {
-  if (seconds % 3600 === 0) return `${seconds / 3600} h`
-  if (seconds % 60 === 0) return `${seconds / 60} min`
-  return `${seconds} s`
-}
-
 const DEPLOYMENT_POLICY_FACTS: Record<DeploymentPolicy, string | null> = {
   disable_redeploy: null,
   allow_redeploy: 'redeploy allowed',
@@ -1296,7 +1353,7 @@ const DEPLOYMENT_POLICY_FACTS: Record<DeploymentPolicy, string | null> = {
 
 /**
  * A repository's notable settings as short facts, lowercase ("caches
- * api.nuget.org", "48 h package delay", "immutable tags"): the list's
+ * api.nuget.org", "7 d package delay", "immutable tags"): the list's
  * sub-line under a name and the edit screen's header. Only what differs from
  * the defaults, and only the options of its format and kind.
  */
@@ -1308,7 +1365,7 @@ export function repositoryFacts(repo: RepoView): string[] {
   if (repo.kind === 'proxy' && repo.remote_url) {
     facts.push(`caches ${hostOf(repo.remote_url)}`)
     if (!docker && !raw && repo.package_delay_seconds > 0) {
-      facts.push(`${shortDuration(repo.package_delay_seconds)} package delay`)
+      facts.push(`${formatDelay(repo.package_delay_seconds)} package delay`)
     }
     const overrides = repo.package_delay_overrides?.length ?? 0
     if (!docker && !raw && overrides > 0) {
@@ -1397,7 +1454,7 @@ export function toCreateBody(values: RepoFormValues): CreateRepo {
   if (values.kind === 'proxy') {
     body.remote_url = values.remote_url.trim()
     if (!docker && !raw) {
-      body.package_delay_seconds = Number(values.package_delay_seconds) || 0
+      body.package_delay_seconds = delaySecondsOf(values.package_delay, values.package_delay_unit)
       if (values.package_delay_overrides.length > 0) {
         body.package_delay_overrides = toOverrides(values.package_delay_overrides)
       }
@@ -1527,7 +1584,7 @@ export function toUpdateBody(
   if (values.kind === 'proxy') {
     const remoteUrl = values.remote_url.trim()
     if (remoteUrl !== before.remote_url) body.remote_url = remoteUrl
-    const delay = Number(values.package_delay_seconds) || 0
+    const delay = delaySecondsOf(values.package_delay, values.package_delay_unit)
     if (!docker && !raw && delay !== existing.package_delay_seconds) {
       body.package_delay_seconds = delay
     }

@@ -13,6 +13,7 @@ import {
   Switch,
   TextField,
 } from '~/components/ui'
+import { intervalFromSeconds, UNIT_SECONDS, type IntervalUnit } from '~/lib/duration'
 
 /**
  * The retention policy editor and its model. A repository's policy takes one
@@ -438,28 +439,6 @@ function fieldsOf(shape: PolicyShape): FieldSpec[] {
 
 function keyOf(field: FieldSpec): string {
   return field.path.join('.')
-}
-
-export type IntervalUnit = 'minutes' | 'hours' | 'days' | 'seconds'
-
-const UNIT_SECONDS: Record<IntervalUnit, number> = {
-  days: 86400,
-  hours: 3600,
-  minutes: 60,
-  seconds: 1,
-}
-
-/** A number of seconds in the largest unit that holds it exactly. */
-export function intervalFromSeconds(seconds: number): {
-  value: string
-  unit: IntervalUnit
-} {
-  for (const unit of ['days', 'hours', 'minutes'] as const) {
-    if (seconds > 0 && seconds % UNIT_SECONDS[unit] === 0) {
-      return { value: String(seconds / UNIT_SECONDS[unit]), unit }
-    }
-  }
-  return { value: String(seconds), unit: 'seconds' }
 }
 
 /** The units a size budget is entered in. */
