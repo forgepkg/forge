@@ -1,6 +1,6 @@
 //! `forge_db::begin` is safe against cancellation (#570): a caller dropped
 //! while Postgres's answer to its `BEGIN` is on the way leaves no connection
-//! inside a transaction, as sqlx's own `Pool::begin` does.
+//! inside a transaction, as sqlx's own `Pool::begin` did before sqlx 0.9.1.
 //!
 //! A relay between the pool and Postgres holds the answer back, so the caller
 //! is dropped exactly then.
@@ -136,13 +136,14 @@ where
 
 #[tokio::test]
 async fn a_caller_dropped_mid_begin_leaves_no_transaction_open() {
-    // sqlx's own `Pool::begin` does: the caller is dropped in that window.
-    // (Should a sqlx release fix it, `forge_db::begin` may go.)
-    assert!(
-        leaves_a_transaction(|pool| async move { pool.begin().await }).await,
-        "sqlx's Pool::begin left no transaction open"
-    );
     assert!(!leaves_a_transaction(|pool| async move { forge_db::begin(&pool).await }).await);
+    // Nor does sqlx's own `Pool::begin` since sqlx 0.9.1, which rolls such a
+    // transaction back. Up to 0.9.0 it left one open, which `forge_db::begin`
+    // was written for; while this holds, `forge_db::begin` may go.
+    assert!(
+        !leaves_a_transaction(|pool| async move { pool.begin().await }).await,
+        "sqlx's Pool::begin left a transaction open"
+    );
 }
 
 /// Poll `future` once.

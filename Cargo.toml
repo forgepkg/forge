@@ -213,7 +213,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # changes (a time in a skipped hour runs right after it, a time in a repeated
 # hour once); chrono-tz is the IANA time-zone database compiled in, so a zone
 # resolves the same in a container image without /usr/share/zoneinfo.
-croner = { version = "4.0.1", default-features = false, features = ["chrono"] }
+croner = { version = "5.0.1", default-features = false, features = ["chrono"] }
 chrono-tz = { version = "0.10" }
 
 # Tests build unoptimized, yet the mock IdPs generate RSA keys and every test
