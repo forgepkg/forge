@@ -137,7 +137,7 @@ EOF
 FORGE_CONFIG="$work/forge.toml" RUST_LOG=info "$server_bin" > "$work/server.log" 2>&1 &
 server_pid=$!
 for _ in $(seq 1 60); do
-  if curl -fsS "$base/healthz" >/dev/null 2>&1; then break; fi
+  if curl -fsS "$base/readyz" >/dev/null 2>&1; then break; fi
   sleep 1
 done
 curl -fsS "$base/readyz" >/dev/null || { cat "$work/server.log"; fail "server not ready"; }
