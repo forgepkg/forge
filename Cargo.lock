@@ -2151,7 +2151,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "forge-cache"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "forge-telemetry",
  "futures-util",
@@ -2168,7 +2168,7 @@ dependencies = [
 
 [[package]]
 name = "forge-core"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "argon2 0.6.0",
  "async-trait",
@@ -2220,7 +2220,7 @@ dependencies = [
 
 [[package]]
 name = "forge-crypto"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "async-trait",
@@ -2241,7 +2241,7 @@ dependencies = [
 
 [[package]]
 name = "forge-db"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2265,7 +2265,7 @@ dependencies = [
 
 [[package]]
 name = "forge-e2e"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "aws-credential-types",
  "aws-sigv4",
@@ -2300,11 +2300,11 @@ dependencies = [
 
 [[package]]
 name = "forge-format-api"
-version = "2.1.0"
+version = "2.2.0"
 
 [[package]]
 name = "forge-format-apt"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "chrono",
  "flate2",
@@ -2321,7 +2321,7 @@ dependencies = [
 
 [[package]]
 name = "forge-format-docker"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "flate2",
  "forge-format-api",
@@ -2335,7 +2335,7 @@ dependencies = [
 
 [[package]]
 name = "forge-format-npm"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -2352,7 +2352,7 @@ dependencies = [
 
 [[package]]
 name = "forge-format-nuget"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -2366,7 +2366,7 @@ dependencies = [
 
 [[package]]
 name = "forge-format-raw"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "base64 0.23.1",
  "forge-format-api",
@@ -2379,7 +2379,7 @@ dependencies = [
 
 [[package]]
 name = "forge-server"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "argon2 0.6.0",
@@ -2460,7 +2460,7 @@ dependencies = [
 
 [[package]]
 name = "forge-storage"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "aws-config",
@@ -2488,7 +2488,7 @@ dependencies = [
 
 [[package]]
 name = "forge-telemetry"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
@@ -2497,7 +2497,7 @@ dependencies = [
 
 [[package]]
 name = "forge-traffic"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6928,7 +6928,7 @@ checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
 
 [[package]]
 name = "xtask"
-version = "2.1.0"
+version = "2.2.0"
 
 [[package]]
 name = "xxhash-rust"
