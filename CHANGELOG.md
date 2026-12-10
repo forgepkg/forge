@@ -12,6 +12,1260 @@ until the release folds them in.
 
 ## [Unreleased]
 
+## [2.2.0]
+
+### Upgrade notes
+
+- A version now records when it was unlisted (`component.unlisted_at`, kept
+  by a database trigger on every path that unlists), for retention's
+  `unlisted_for_days`. The upgrade gives versions that are unlisted already
+  the time of their last change (`updated_at`): every way of unlisting set it
+  then, so it is never earlier than the unlisting, and a version changed
+  after it was unlisted counts from that later change. A content selector a
+  retention rule names can no longer be deleted (409) until no rule names it.
+  Policies stored before keep running as they did.
+  ([#185](https://github.com/forgepkg/forge/issues/185))
+- A `forge.toml` copied from `forge.toml.example` sets `max_entries = 10000`
+  and `max_central_directory_bytes = 16777216` under `[nuget]`, which keep the
+  old limits: delete the two lines, or raise them, to take the new defaults
+  (1 000 000 entries, a 256 MiB zip directory).
+  ([#619](https://github.com/forgepkg/forge/issues/619))
+- Forge requires PostgreSQL 18 or newer; it asked for 15 or newer before. On
+  PostgreSQL 15 to 17, upgrade PostgreSQL first (`pg_upgrade`, or a dump and
+  restore), then Forge: Forge does not check the server's version, and on an
+  older server a query that uses what 18 added fails. The in-cluster PostgreSQL
+  of the Helm chart and of the kustomize component runs 18 already.
+  ([#637](https://github.com/forgepkg/forge/issues/637))
+- Imports drop the Nexus name. The `nexus_import` and `nexus_import_item`
+  tables are `repository_import` and `repository_import_item`. In the admin
+  API's import view, `url` is the source (a feed's service index or a
+  registry), `nexus_version` is `source_server` (the `Server` header the
+  source answered with), and `source_repository`, `registry_url` and the
+  progress's `assets` and `size` are gone; `names` and `source_total` are new.
+  The previous request, a Nexus `url` and `repository` (and `registry_url`),
+  is still accepted. An import stored before the upgrade still lists; resumed,
+  its scan starts again, because its cursor was a Nexus `continuationToken`,
+  and what it copied already comes out `identical`. Nexus' REST API is no
+  longer read, so a version's last download and uploader in Nexus are not
+  carried over.
+  ([#642](https://github.com/forgepkg/forge/issues/642))
+- The **Accept passwords over HTTP Basic on the feeds** setting
+  (`allow_password_basic` in `/admin/settings/auth`) is gone: the upgrade
+  copies its value onto the local realm's new **Accept passwords from clients
+  (HTTP Basic)** (`accept_client_passwords`, **Admin → Authentication**), and
+  `PUT /admin/settings/auth` refuses the key. Credential-forwarding realms
+  accept their users' passwords from clients, as before. With
+  `allow_password_basic` off, the local realm's passwords were accepted over
+  Basic anyway while a credential-forwarding realm was enabled; now they are
+  not, and local users sign their clients in with tokens unless the local
+  realm is set to accept passwords. Scripts that set `allow_password_basic`
+  set the realm instead (`PATCH /admin/realms/{id}`).
+  ([#647](https://github.com/forgepkg/forge/issues/647))
+- Forge always serves the web UI: `web.enabled` was removed. A configuration
+  that sets `enabled = false` under `[web]`, or `FORGE_WEB__ENABLED=false`,
+  refuses to start: remove the setting. A leftover `enabled = true` changes
+  nothing. A deployment without the web UI lacked the administration screens,
+  the page on which an invited user chooses their password and the page that
+  approves an `npm login` in the browser.
+  ([#652](https://github.com/forgepkg/forge/issues/652))
+- The upgrade gives the built-in `reader` role to every user who did not hold
+  `writer`: they read every repository from then on. Administrators get it
+  too, so one whose identity provider or upstream later takes `admin` away
+  stays a reader, as an account created after the upgrade does. Service
+  accounts keep only their own roles (Roles only). A role an administrator
+  had named `reader` is renamed `reader-<id>`, its grants and members kept.
+  `POST /admin/users` without a `role` now makes a user a reader and a
+  service account roles only; `"role": "roles_only"` gives no built-in role.
+  A realm that creates accounts makes them readers unless its **Access level
+  of new accounts** is set to Roles only.
+  ([#733](https://github.com/forgepkg/forge/issues/733))
+- A workload-identity rule that named a role an administrator had named
+  `reader` names it under its new name, `reader-<id>`, too, so the CI jobs it
+  matches keep that role's grants instead of the built-in `reader`'s (every
+  repository). The keys those realms' jobs exchanged before the upgrade stop
+  working with the change; the jobs exchange their ID tokens again. A rule
+  that names `reader` while no role of that name exists, for example because
+  the role was deleted, refused the jobs it matched until now; from the
+  upgrade on it grants the built-in `reader`, every repository. Before
+  upgrading, check the rules of each workload-identity realm under **Admin →
+  Authentication**, and point such a rule at a role that exists or remove it.
+  ([#749](https://github.com/forgepkg/forge/issues/749))
+- `POST /admin/users` with an explicit `"role": "reader"` now gives the new
+  account the built-in `reader` role, read on every repository, private ones
+  included. In 2.1 `reader` meant no built-in role, and the service-account
+  form and API examples sent it: a provisioning script or Terraform module
+  written for 2.1 that creates a service account with `"kind": "service"` and
+  `"role": "reader"` succeeds as before, and the account now reads every
+  repository instead of only what its own roles grant. The service accounts
+  that exist at the upgrade are not widened, only the ones created after it.
+  Change such requests to send `"role": "roles_only"`, or to leave `role` out,
+  which means the same for a service account. Make the change together with
+  the upgrade: 2.1 does not accept `roles_only`. `PATCH /admin/users/{id}`
+  takes no `role`, so it is not affected.
+  ([#755](https://github.com/forgepkg/forge/issues/755))
+- From the upgrade on, every instance counts the requests it serves for
+  **Admin → Traffic** and records the client address of each, without an
+  administrator turning anything on. The addresses are personal data (under
+  the GDPR, for one): an IPv6 client is kept by its /64 alone, and the
+  statistics, addresses included, are kept 14 days by default. Turn
+  **Client addresses** or **Count requests** off, or set another retention,
+  under **Admin → Traffic → Settings** (`/admin/settings/traffic`); with
+  addresses off, requests are still counted by repository, country and
+  autonomous system.
+  ([#758](https://github.com/forgepkg/forge/issues/758))
+- Two of the upgrade's migrations reach the 2.1 instances that still serve
+  during a rolling restart; upgrade in a quiet window. The migration that
+  adds `component.unlisted_at` locks `component` (`ACCESS EXCLUSIVE`) and,
+  before it commits, writes the column on every unlisted version: until then
+  every query on `component` waits, from every instance, the 2.1 ones
+  included. It is brief on most installs and takes longest where many
+  versions are unlisted, as on a NuGet repository, where a client's delete
+  unlists (`SELECT count(*) FROM component WHERE NOT listed` counts the rows
+  it writes). The rename of `nexus_import` to `repository_import` takes the
+  table away from the 2.1 instances: until the last one is replaced, its
+  import worker logs `relation "nexus_import" does not exist` every few
+  seconds and its import API fails with the same error, and an import running
+  on it stops there. Let running imports finish, or cancel them, before the
+  upgrade, and start none until every instance runs 2.2.0. An import caught
+  by the upgrade stays `running` and is continued by a 2.2.0 instance once
+  its lease has run out (two minutes), as a resumed one is.
+  ([#764](https://github.com/forgepkg/forge/issues/764))
+- **Stop every 2.1 instance before the first 2.2.0 instance starts**, rather
+  than rolling the upgrade. The first 2.2.0 instance migrates the database,
+  and 2.1 instances that still serve then go wrong in three ways. They sign
+  no one in through a credential-forwarding realm: 2.2.0 writes the new
+  `accept_client_passwords` setting into the realm of `[auth.upstream_basic]`
+  when it first starts (and into any such realm it saves), 2.1 cannot read
+  the realm then and skips it ("credential-forwarding realm skipped"), and
+  its users get 401 from those instances. An image retention policy saved on
+  2.2.0 with a glob in `protected_tags` deletes, when a 2.1 instance runs it,
+  the old tags the glob protects, since 2.1 reads `release-*` as a tag's
+  name; 2.1 also ignores the package delay's per-package overrides. And an
+  account a 2.1 instance creates (an OIDC or trusted-header first sign-in) or
+  sets to Reader gets no built-in `reader` role, which the upgrade gives only
+  to the accounts that exist when it runs: on 2.2.0 it is Roles only and
+  reads nothing. With the Helm chart, upgrade with
+  `--set strategy.type=Recreate` or scale the deployment to zero first; with
+  the Kubernetes manifests, scale the `forge` deployment to zero before
+  applying 2.2.0. After an upgrade that rolled, look in **Admin → Users** for
+  accounts created meanwhile whose access level is Roles only.
+  ([#788](https://github.com/forgepkg/forge/issues/788))
+- `yarn npm login` (Yarn 2+) and `npm login --auth-type=legacy` take a local
+  account's password only while the local realm's **Accept passwords from
+  clients (HTTP Basic)** is on, as the feeds do. In 2.1 these logins took it
+  whatever `allow_password_basic` said. The upgrade sets the local realm's
+  setting from `allow_password_basic`, which was off by default, so on such an
+  install these logins answer 401 for every local account after the upgrade;
+  accounts of a credential-forwarding realm sign in as before. Turn the
+  setting on for the local realm under **Admin → Authentication**, or sign npm
+  in with the browser (`npm login`) or a token from the web UI.
+  ([#793](https://github.com/forgepkg/forge/issues/793))
+- From the upgrade on, a request that names the role `reader` gets the
+  built-in `reader`, which reads every repository, and no longer the role an
+  administrator had named `reader`, now `reader-<id>`. Nothing errors:
+  `PUT /admin/users/{id}/roles` with `{"role": "reader"}` succeeds and gives
+  the account read on every repository, so a script, Terraform module or
+  runbook written for 2.1 that assigns that role by name, or looks its id up
+  by name in `GET /admin/roles`, widens what its accounts read. Creating a
+  role named `reader` (`POST /admin/roles`) answers 409, since the built-in
+  role holds the name; a script that takes the 409 for "the role exists"
+  goes on with the built-in one. Before upgrading, change such requests to
+  pass the role's `role_id`, which the upgrade keeps, or after it to name
+  `reader-<id>`. `GET /admin/roles` and **Admin → Roles** list the renamed
+  role under its new name.
+  ([#822](https://github.com/forgepkg/forge/issues/822))
+- `GET /admin/formats` no longer reports a `version` for each format: the
+  formats are part of Forge and have its version, which `GET /version`
+  reports.
+- Upgrades to 2.2.0 are from 2.1.0 on. A 2.0.0 install upgrades to the latest
+  2.1 release first.
+
+### Features
+
+- Once a token is created under **Your tokens** (or on an account's page under
+  **Admin → Users** and **Admin → Service accounts**), the page shows how to
+  use it, with the token and the account's username filled in, for a
+  repository it reaches: `docker login` and `helm registry login`, `npm config
+  set` with the `.npmrc` and `.yarnrc.yml` lines, `dotnet nuget add source`,
+  `dotnet nuget push` and a `NuGet.config`, `curl` with the token as the
+  password or as a Bearer token, and apt's `auth.conf.d` entry. The tokens a
+  user creates or revokes in the web UI, and the sign-ins of the web UI
+  (password and OIDC, also those refused), are audit-logged (`forge::audit`),
+  like the client logins already were. A new page,
+  [docs/nuget.md](docs/nuget.md), connects NuGet clients, and
+  [docs/raw.md](docs/raw.md#logging-in) says how curl and other HTTP clients
+  log in.
+  ([#39](https://github.com/forgepkg/forge/issues/39))
+- The login screen remembers the accounts signed in on a device and offers them
+  the next time, like Microsoft's "Pick an account": one click continues at the
+  password step, or at the identity provider, which now gets the account as
+  `login_hint` and does not ask for it again (the email typed into the
+  identifier-first form is passed the same way). **Use another account** shows
+  the usual form, and an account can be forgotten. The browser keeps at most
+  five, never a password or a session. Kiosks and shared computers turn it off
+  with **Remember accounts on the login screen** under **Admin → Settings**
+  (`remember_accounts` in `/admin/settings/auth`).
+  ([#115](https://github.com/forgepkg/forge/issues/115))
+- apt repositories for Debian and Ubuntu packages (`"format": "apt"`, served at
+  `/repository/<name>/` like Nexus'): hosted repositories take `.deb` uploads
+  (Nexus' `curl --data-binary` `POST`, a form or a `PUT`) and publish them as
+  one distribution, the repository's `distribution` option, with `InRelease`,
+  `Release.gpg` and `Packages` indexes (also `.gz`, `.xz` and `by-hash`) signed
+  by Ed25519 keys of the repository's own, which **Admin → Repositories**
+  generates, imports and rotates; proxies cache a Debian or Ubuntu mirror's
+  distribution, passing its signed indexes on unchanged and checking packages
+  against them. Each repository's page shows its `sources.list` line, its key
+  and its `auth.conf.d` entry, and browses its distribution by component and
+  architecture ([apt repositories](docs/apt.md)).
+  ([#176](https://github.com/forgepkg/forge/issues/176))
+- A proxy's package delay has per-package overrides and early releases.
+  `package_delay_overrides`, edited under the proxy's **Package delay**, is an
+  ordered list of other delays: the first entry that matches a package, by a
+  content selector (`"selector": "trusted-vendors"`) or by a glob of its own
+  (`"pattern": "Microsoft.*"`), decides its delay. `0` exempts trusted
+  publishers, a longer value holds a package back longer, and every other
+  package keeps `package_delay_seconds`. An administrator can also release one
+  version early, with a reason, from **Release now** on the package's page or
+  `POST /admin/repositories/{name}/packages/{id}/versions/{version}/release-delay`:
+  it is served at once while the package's other versions keep their delay, a
+  version the upstream has not published yet included. Listings,
+  registration, search and downloads honour both, and a change applies at
+  once, without waiting for the metadata TTL. A content selector an override
+  names cannot be deleted. See [docs/package-delay.md](docs/package-delay.md).
+  ([#184](https://github.com/forgepkg/forge/issues/184))
+- Retention policies run on a cron schedule in a time zone (`schedule`,
+  `schedule_timezone`: `0 3 * * *` in `Europe/Berlin` runs at 03:00 Berlin
+  time, summer and winter), as an alternative to `min_run_interval_seconds`,
+  and `max_run_seconds` stops a run at the end of its window, the next run
+  going on with the rest; Run now still runs at once, and the Retention
+  screen shows the schedule, the next run and a draft's next run times. This
+  holds for package, raw file and image policies. Package rules gain the
+  triggers `prerelease_superseded_for_days` (a prerelease once a release that
+  comes after it has been out N days), `unlisted_for_days` (delete what was
+  unlisted N days ago) and `max_versions_per_package` (a pure count, on proxy
+  rules too), and the filters `version_pattern` / `exclude_version_pattern`
+  (globs on the version), `selector` (a content selector, which cannot be
+  deleted while a rule names it) and `release_type: snapshots`; image rules
+  gain `tag_pattern` / `exclude_tag_pattern` and globs in `protected_tags`.
+  Protections win over every trigger, the preview shows each decision's
+  reason, and the Retention screen edits every field. The format contract
+  gets retention hooks (`version_class`, `retention_partition`) so a format
+  says what a prerelease, a snapshot and "the newest N" are; `docs/retention.md`
+  lists every rule with examples.
+  ([#185](https://github.com/forgepkg/forge/issues/185))
+- Forge can be reached under further host names, such as the old Nexus host
+  pointed at Forge, with URLs rendered for that host: `server.alias_base_urls`
+  lists them (`["https://nexus.example.com"]`). A request whose `Host` names an
+  alias gets the client protocols' URLs on it: a NuGet service index lists its
+  resources there, an npm packument its tarballs, and the registry names
+  `https://<alias>/v2/token` as its token realm and the alias as its service,
+  so a client configured with the alias (`dotnet restore`, `docker login`,
+  `helm pull`) never needs the public host. Any other `Host` keeps URLs on `public_base_url`. The
+  web UI, sign-in, cookies and connect snippets stay on `public_base_url`, and
+  a web UI page requested on an alias is redirected there. An alias counts as
+  one of the server's own names for the trusted-header realms, and no docker
+  repository may have it as its host (the admin API refuses one, startup fails
+  while one does). **Admin → System** shows the public URL and the aliases.
+  See [docs/deployment.md](docs/deployment.md#further-host-names-aliases).
+  ([#312](https://github.com/forgepkg/forge/issues/312))
+- Workload identity: a rule of a self-managed issuer can take every project of
+  the issuer (`"issuer_wide": true`, **Every project of this issuer** in the
+  realm's rules), so every CI job of a self-managed GitLab can restore without
+  a list of namespace or project IDs to keep current. Such a rule needs no
+  identity condition (conditions such as `ref_protected` may narrow it), must
+  come after every other rule, and is refused for GitHub Actions and
+  GitLab.com. A job it matched holds its role's grants capped at `read`, with
+  the CI token, an exchanged key and registry tokens alike; a rule for a
+  project ahead of it, or a trusted publisher, still lets a project publish.
+  Realms without such a rule keep their keys on upgrade.
+  ([#626](https://github.com/forgepkg/forge/issues/626))
+- The rules of a workload-identity realm can be edited as JSON in the web UI:
+  **Edit as JSON**, in the realm's **Rules**, shows them as the admin API takes
+  them, to copy into another realm or another Forge, and replaces them with
+  pasted ones: the rules, a realm's config or a whole realm (the guides'
+  examples paste as they are), or one rule. JSON it cannot read is reported
+  with where it is (`rules[2].conditions[0].any_of`) and changes nothing.
+  Applying saves nothing: the rules are checked and saved with the realm, like
+  typed ones.
+  ([#627](https://github.com/forgepkg/forge/issues/627))
+- Imports read the source through the format's own protocol instead of Nexus'
+  REST API, so a hosted repository can import from any server that speaks it:
+  a NuGet v3 feed (Nexus' `/repository/<name>/index.json`, Artifactory,
+  ProGet, BaGet, another Forge) or a registry (Nexus, Harbor, a `distribution`
+  registry, another Forge), through its catalog, tag lists and referrers API,
+  or through the referrers tag schema where it has none. An import can name
+  its package IDs or images instead (`names`), for a feed without a search, a
+  package Nexus' search misses, or a registry without a catalog. A NuGet
+  version is verified against the SHA-512 a feed's registration lists, and a
+  second run downloads nothing Forge holds with it. An imported version counts
+  as downloaded at its import, so retention's `not_downloaded_for_days` does
+  not delete it right after; nuget.org's `1900-01-01` is no publish time. The
+  import is named neutrally: **Import** in the web UI, `docs/import.md`.
+  ([#642](https://github.com/forgepkg/forge/issues/642))
+- An import copies an npm registry's packages into a hosted npm repository:
+  Nexus' `/repository/<name>`, Verdaccio, Artifactory or another Forge. The
+  packages come from the registry's search, or from its `/-/all` where the
+  search lists nothing (Nexus, Verdaccio), or from the packages and scopes
+  (`@acme`) the import names. Every version's tarball is downloaded from the
+  import's URL, whatever host `dist.tarball` names, and checked against
+  `dist.integrity` (or `dist.shasum` alone); its publish time comes from the
+  packument's `time`, and its deprecation comes along. The dist-tags are set
+  once their versions are in Forge. A second run downloads only what is new
+  and moves the dist-tags the source moved; a dist-tag or deprecation changed
+  in Forge follows `on_conflict`. The web UI offers the import on npm hosted
+  repositories.
+  ([#643](https://github.com/forgepkg/forge/issues/643))
+- An import copies an apt repository's packages into a hosted apt repository:
+  Nexus' `/repository/<name>`, a static repository a web server serves (made
+  with `dpkg-scanpackages` or `apt-ftparchive`) or another Forge. The import
+  takes the repository's base URL and a distribution (by default the hosted
+  repository's own), and reads `dists/<distribution>/InRelease` (or
+  `Release`); given the source's public key, only a `Release` that key signed.
+  Each `Packages` index is checked against the SHA-256 `Release` lists for it,
+  and each `.deb` against the size and SHA-256 its index lists, then written
+  under the component the source lists it in. A package Forge holds with the
+  same SHA-256 is skipped without a download, so a second run copies only
+  what is new. The web UI offers the import on apt hosted repositories.
+  ([#644](https://github.com/forgepkg/forge/issues/644))
+- Whether a client may sign in with a password over HTTP Basic (a NuGet, raw
+  or Helm feed, `docker login`, `npm login --auth-type=legacy`) is set per
+  realm: **Accept passwords from clients (HTTP Basic)** on the local and
+  credential-forwarding realms under **Admin → Authentication**
+  (`accept_client_passwords`). A credential-forwarding realm accepts its
+  users' passwords by default, as a Nexus that checks them does; the local
+  realm accepts none by default, and its users sign their clients in with
+  tokens. An enabled credential-forwarding realm no longer opens the local
+  realm's passwords to every client as well, and a password a client sends
+  for a local account while the local realm is closed is refused like a wrong
+  one and never forwarded upstream. The browser login takes every realm's
+  passwords, and an API token works as before.
+  ([#647](https://github.com/forgepkg/forge/issues/647))
+- Command-line clients sign in through the browser with the OAuth 2.0 device
+  authorization grant (RFC 8628), the login Forge's coming helpers (`forge
+  login`, `docker-credential-forge`, `nuget-plugin-forge`) use, OIDC and Entra
+  sign-ins included: `POST /auth/device/code` gives the client a code, which
+  its user enters on the web UI's new `/device` page (or arrives with it filled
+  in), checks the client, scope, address and time shown there, and approves;
+  the client polls `POST /auth/device/token` and receives an API token of that
+  user, once. `GET /.well-known/oauth-authorization-server` names both
+  endpoints. Only the helpers' client ids are accepted, a `scope` (`read`,
+  `write`, `delete`, `repository:<name>`) narrows the token, and no refresh
+  token is issued: the token lasts `cli_login.token_lifetime_days`, like npm's
+  browser login's, and is listed and revocable on the user's tokens page.
+  Wrong codes are limited per network and per session, and polls per network
+  (`auth.device_polls_per_minute`, 600 a minute) and per code. **Admin →
+  Settings → Device login** turns it off and sets the polling interval. See
+  [docs/deployment.md](docs/deployment.md#device-login).
+  ([#649](https://github.com/forgepkg/forge/issues/649))
+- An administrator can accept an invited user's invitation for them, with a
+  password they set: **Accept invitation** on the user's page under
+  **Admin → Users**, or `POST /admin/users/{id}/invitation/accept`. It hands an
+  account over ready to use (an install without email, a user without a
+  mailbox) whether its invitation is still live or has expired: the password
+  becomes the account's, the account is active, and the invitation link stops
+  working. The password follows the invitation page's rules (at least 12
+  characters); an account whose user chose a password already, an account of
+  another realm, a service account and a deactivated account are refused. This
+  is the only way an administrator sets another person's password.
+  ([#653](https://github.com/forgepkg/forge/issues/653))
+- An import copies a raw repository's files into a hosted raw repository.
+  Raw has no listing of its own, so the import reads Nexus' asset listing
+  (`/service/rest/v1/assets`) of a Nexus raw repository, another Forge's JSON
+  listing, or the paths it names, for a plain web server, where a file is
+  checked against its `.sha256` sidecar. A file is verified against its size
+  and the checksums listed, and stored through the same rules as an upload
+  (the administrator's selectors, the read-only policy, deduplication, the
+  audit trail, with the uploader); one Forge holds with the listed SHA-256 is
+  not downloaded again, and a changed file follows `on_conflict`. The source's
+  content type is kept, its upload time (`blobCreated`, `last_modified`,
+  `Last-Modified`) becomes the file's, and its last download too, or the
+  import time where it names none, so retention does not delete it right
+  after the import. A path Forge refuses fails as its own item. The web UI
+  offers **Import** on raw hosted repositories.
+  ([#656](https://github.com/forgepkg/forge/issues/656))
+- Docker proxies serve a layer they do not hold yet while they download it,
+  instead of after it is downloaded, verified and stored: `docker pull`
+  receives the layer as it arrives from the upstream, and other pulls of it
+  on the same instance meanwhile are served from that one download. A layer
+  is still cached only once it matches its digest, and its last byte is sent
+  only then: a layer that does not match ends the response short, an error
+  the client retries. The download finishes and is cached also when its
+  client goes away. The temp space it takes (`server.max_staging_bytes`,
+  reserved whole when it starts) is given back once the layer is stored: a
+  client still reading the layer goes on from the store, so one that reads
+  slowly, or stops reading, does not hold it. Image configs (at most 1 MiB)
+  and layers whose upstream sends no `Content-Length` are downloaded before
+  they are served, as before.
+  ([#679](https://github.com/forgepkg/forge/issues/679))
+- **Admin → Traffic** shows how many requests each client made to each
+  repository, day by day, over every instance, and the countries and
+  autonomous systems they came from. Each list narrows the view: a repository
+  shows where its requests came from, a country, network or client what it
+  used. Every instance writes its daily counts to Forge's bucket once a
+  minute, as Parquet files under `traffic/v1/` that DuckDB or pandas read too,
+  so the page covers all instances without Redis. Countries and networks come
+  from MaxMind's GeoLite2 databases, which Forge downloads every three days
+  with a MaxMind account ID and license key set under **Admin → Traffic →
+  Settings**, or which can be put in the bucket by hand. Recording, client
+  addresses and the retention (14 days by default) are set there too.
+  ([#709](https://github.com/forgepkg/forge/issues/709))
+- The access level Reader is a role now: the built-in `reader` role reads
+  every repository, ones created later included, as `writer` publishes to
+  every one. The level without a built-in role, where only the account's
+  other roles count, is **Roles only**. An OIDC or trusted-header realm that
+  creates accounts gives them the level its **Access level of new accounts**
+  names (`new_account_access`: `reader`, the default, or `roles_only`), on its
+  page under **Admin → Authentication**.
+  ([#733](https://github.com/forgepkg/forge/issues/733))
+- A group member can be scoped to package ids: `"packages": ["@fortawesome/*"]`
+  when adding it to a group, or `PATCH /admin/repositories/<group>/members/<member>`
+  later, and the group asks it only about the ids those patterns match (globs,
+  a content selector's syntax, matched case-insensitively; empty, the default,
+  is every id). For any other id the member is not asked at all: no upstream
+  request, no cached not-found. A proxy that passes a public registry through
+  (GitLab's npm registry, npm.fontawesome.com, a Nexus proxying nuget.org) is
+  then no longer asked about every public package the group serves. Scopes hold
+  for search and for nested groups, apply to npm, NuGet and Docker / OCI groups
+  (groups of files have none), and only narrow: prefer hosted, reserved prefixes
+  and owners are decided as without them. The group's **Members** screen sets a
+  scope when adding a member and changes it with **Packages** on its row
+  ([npm](docs/npm.md#scoping-a-member-to-its-packages)).
+  ([#743](https://github.com/forgepkg/forge/issues/743))
+- Proxy repositories keep the upstream documents they read (npm packuments,
+  NuGet registrations, version listings and service indexes) for every
+  instance and across restarts: the bytes in the object store, like packages,
+  and in PostgreSQL when the upstream last sent or confirmed each and its
+  `ETag` / `Last-Modified`. Within the metadata TTL any instance serves the
+  stored copy without asking the upstream; after it, the proxy asks whether
+  the document changed (`If-None-Match`, `If-Modified-Since`) and a
+  `304 Not Modified` downloads nothing. Before, each instance fetched every
+  document itself, a restart forgot them all, and large packuments evicted
+  each other from the in-process cache long before their TTL ended. The new
+  `forge.proxy.upstream.documents` metric counts the documents served stored,
+  revalidated or downloaded. Invalidating a proxy's cache, repointing it or
+  deleting it deletes its stored documents; ones no request read for a week
+  are removed.
+  ([#745](https://github.com/forgepkg/forge/issues/745))
+- A proxy's package delay, and each override's, is entered in the web UI as a
+  number and a unit (days, hours, minutes or seconds) instead of in seconds
+  alone, and a stored delay opens in the largest unit that holds it exactly:
+  `604800` reads back as 7 days. The repository list shows such a delay as
+  "7 d package delay", as a delayed version's badge does, not "168 h". The
+  admin API still takes `package_delay_seconds` and `delay_seconds` in
+  seconds.
+  ([#948](https://github.com/forgepkg/forge/issues/948))
+- An npm proxy or group can offer
+  `npm config set replace-registry-host <package-lock.json-host>` in its
+  **Connect** panel in the web UI, which has npm download the tarballs of a
+  `package-lock.json` written against another registry through the repository
+  instead. It is off by default: an administrator switches on **Show npm's
+  replace-registry-host setting** in the repository's settings (admin API:
+  the option `show_replace_registry_host`). A format option can now be such a
+  switch (`OptionInput::Switch`).
+
+### Fixed
+
+- With the identifier-first login screen, an account with a password whose
+  username is in an OIDC realm's login domain could not sign in from the
+  browser: the screen sent it to the identity provider and never asked for
+  the password. That locked out an administrator who added a realm with their
+  own domain. While a password realm is enabled, the screen now offers **Sign
+  in with a password instead**, for every username alike, and so does the
+  notice of a sign-in the identity provider refused or failed. The routing by
+  login domain and the combined screen are unchanged.
+  ([#531](https://github.com/forgepkg/forge/issues/531))
+- Browsing a NuGet group in the web UI loaded every version of each member's
+  first 1,000 packages on every page, and listed no package past them: a
+  member's 1,001st package was reachable only by browsing the member itself,
+  and the group's total stopped there. A group now lists, counts and pages
+  the ids of all its members' packages, and loads versions for the packages
+  on the page alone. Its members are searched a few at a time rather than one
+  after another. NuGet searches of a group over hosted members, or over an
+  offline proxy, change the same way.
+  ([#536](https://github.com/forgepkg/forge/issues/536))
+- The web UI's package page looked for a README in the latest version's
+  manifest for every format, although only npm's manifests carry one. For a
+  NuGet package each page view read the stored manifest for nothing, and a
+  refresh of a proxy's package from its upstream (off the request once the
+  listing is stale, or with **Refresh from upstream**) asked the upstream for
+  the `.nuspec` of a version nobody had downloaded, or downloaded the whole
+  package where the upstream serves no manifest. The manifest is now read
+  only for a format that shows a README. A group also loaded its memberships
+  and the caller's grants again for each of the page's reads; a request now
+  loads them once.
+  ([#537](https://github.com/forgepkg/forge/issues/537))
+- The web UI's confirmation of an image delete counted the rows the image page
+  lists, at most the newest 1,000 tags and 1,000 manifests: an image of 50,000
+  tags was announced as "1,000 tags and 1,000 manifests", a manifest's delete
+  could leave out tags and referrers it takes and the warning that an index
+  lists the manifest, and deleting a chart version did not say that the other
+  tags of its manifest (`oras tag`, `crane tag`) go too. The whole image is now
+  counted by its totals, and a manifest's or chart version's confirmation shows
+  what the server would delete: every tag on the manifest, the manifests and
+  referrers that go along, and the indexes that list it. The admin API answers
+  that as `GET /admin/repositories/<name>/images/delete-preview`, with the
+  delete's `image` and `reference`.
+  ([#546](https://github.com/forgepkg/forge/issues/546))
+- With telemetry off, two of its measurements still cost work: retention read
+  each repository's size (a `SUM` over its assets, images or files) before
+  every run and again after one that deleted something, and the connection
+  pool emitted an event on every acquire for a metrics layer that recorded
+  nothing. Both now happen only with `telemetry.metrics` on; a dry run and a
+  disabled policy, which free nothing, no longer read the size either.
+  ([#549](https://github.com/forgepkg/forge/issues/549))
+- A Helm chart's page reads the chart archive as Helm does. To Helm (Go's
+  `archive/tar`), a directory, a link, a device or a FIFO has no body, whatever
+  size its header gives: the next entry starts right after its header. Forge
+  skipped the size the header gave, so an archive could show on the chart page
+  another README or `values.yaml` than Helm reads. Forge now reads those entries
+  with no body, takes an old-style entry whose path ends in `/` for a
+  directory, and reads a link or device named like the README or `values.yaml`
+  as an empty file, as Helm loads it.
+  ([#552](https://github.com/forgepkg/forge/issues/552))
+- With an outbound proxy set for the proxy repositories (`HTTPS_PROXY`,
+  `HTTP_PROXY` or `ALL_PROXY`) and no `NO_PROXY` entry for the Collector, the
+  telemetry export went to that proxy, also for the default
+  `http://localhost:4318`: the exports failed, and to a plain-HTTP endpoint the
+  proxy was sent the telemetry and `OTEL_EXPORTER_OTLP_HEADERS` (a vendor's API
+  key, say) in the clear. Forge now connects to the OTLP endpoint directly,
+  whatever the proxy variables say. An installation that reached its telemetry
+  backend through the outbound proxy exports to a Collector instead, which
+  forwards through the proxy.
+  ([#558](https://github.com/forgepkg/forge/issues/558))
+- With `[telemetry]` on, the OpenTelemetry SDK's warnings about an `OTEL_*`
+  value it cannot use were lost, because it reads them before the log is set
+  up: a `telemetry.samplerArg: "10%"` in the Helm values, or any
+  `OTEL_TRACES_SAMPLER_ARG` that is no number, silently sampled every trace.
+  The warnings are now printed on the console. A start that fails (the
+  database, the migrations, the bucket) was only printed to stderr and the
+  telemetry was not flushed, so with `telemetry.logs` the log backend never
+  showed why an instance was crash-looping; the failure is now logged as an
+  error, `forge-server failed to start`, and exported before the process ends.
+  ([#559](https://github.com/forgepkg/forge/issues/559))
+- Deleting a manifest of an image from the web UI's image page or with
+  `DELETE /admin/repositories/{name}/images` while a push added an index
+  listing one of its platform manifests could delete that platform manifest:
+  the new tag stayed, and pulling it failed for that platform. The delete now
+  decides on the image as it is once it holds the image's locks, and a
+  manifest pushed meanwhile stays with what it lists. A delete of a manifest
+  or an image that deadlocked with a push answered 500; it is run once more.
+  ([#560](https://github.com/forgepkg/forge/issues/560))
+- The page of an image in the web UI (`GET /browse/images/{repo}/{image}`)
+  lists at most its newest 1,000 tags and 1,000 manifests, but every request
+  still read all of the image's manifests and tags from the database, with
+  the tags and the children of each, before it kept those: work that grew
+  with the image, for any reader of the repository, once per member of a
+  group. The page now reads the manifests it lists, through a new index on
+  `oci_manifest` (repository, image, push time) that the upgrade's migration
+  builds, and counts the others. What it shows is unchanged.
+  ([#561](https://github.com/forgepkg/forge/issues/561))
+- A Docker group's pages labelled the times of manifests served by a proxy
+  member "Pushed", though they are when Forge cached them from the upstream.
+  An image's manifests now say "Cached" or "Pushed" by the member each comes
+  from, and "Pushed / cached" with a label on each row where the members mix;
+  a group's image list, which names no member, heads its column "Last pushed /
+  cached".
+  ([#562](https://github.com/forgepkg/forge/issues/562))
+- Deleting a manifest or a whole image (from the web UI's image page, with
+  `DELETE /admin/repositories/{name}/images`, or by image retention) while a
+  push moved a tag of the same image, or while a tag of it was deleted, could
+  deadlock: the delete locked the image's manifests and then its tags, the
+  tag's writer the tag and then its manifest, and whichever Postgres aborted
+  answered 500 (a retention run failed its batch). Every write to an image's
+  manifests and tags now takes one lock on the image first, so they wait for
+  each other instead.
+  ([#575](https://github.com/forgepkg/forge/issues/575))
+- A database pool that ran out of connections while checking a request's
+  credentials (an API key, HTTP Basic, a Bearer token on a plugin route or a
+  browser session) answered 503 but did not count the timeout in
+  `db.client.connection.timeouts` (`db_client_connection_timeouts_total`), so
+  the `ForgeDatabasePoolExhausted` alert stayed silent while every
+  authenticated request failed. These timeouts now count like those on the
+  other request paths.
+  ([#578](https://github.com/forgepkg/forge/issues/578))
+- The Helm chart set no `OTEL_*` variable for a telemetry signal turned on
+  through the `config` pass-through (`config.telemetry.metrics: true`), so
+  Forge exported to `http://localhost:4318` and ignored `telemetry.endpoint`,
+  `telemetry.headersSecret`, the sampler and the resource attributes. Such a
+  signal now gets the same `OTEL_*` environment as one turned on with
+  `telemetry.metrics`, `traces` or `logs`.
+  ([#579](https://github.com/forgepkg/forge/issues/579))
+- With a few dozen to about a hundred proxy repositories, the per-repository
+  metrics (`http.client.request.duration`, `forge.proxy.lookups`) passed the
+  OpenTelemetry SDK's limit of 2,000 attribute sets per instrument: what was
+  recorded with a further one, a proxy's first 429, landed in a single
+  `otel.metric.overflow=true` series without repository or status, with
+  nothing logged, so alerts and dashboard panels by `forge_repository` missed
+  it. Every instrument that carries `forge.repository` now has room for 1,000
+  repositories, Forge logs a warning once per instrument when an attribute set
+  overflows all the same, and the deployment guide (Telemetry) names the
+  threshold past which to turn `telemetry.per_repository` off.
+  ([#580](https://github.com/forgepkg/forge/issues/580))
+- Health probes (`/healthz`, `/readyz`) exported a span, with the readiness
+  check's S3 call beneath it, unless the trace sampler was parent-based
+  (`OTEL_TRACES_SAMPLER=always_on` or `traceidratio`, the chart's
+  `telemetry.sampler`): a pod probed every few seconds flooded the trace
+  backend. They make no spans now, whatever the sampler.
+  ([#581](https://github.com/forgepkg/forge/issues/581))
+- `forge.worker.interval` was recorded once, when a worker started, so with
+  delta temporality (`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta`)
+  only the first export carried it, and the `ForgeWorkerStalled` alert, which
+  compares it with `forge.worker.last_success.time`, stopped matching. It is
+  now reported on every export for every running worker, with the same name,
+  unit and `forge.worker` attribute.
+  ([#582](https://github.com/forgepkg/forge/issues/582))
+- An `Authorization` scheme in another case than `Basic` / `basic`, such as
+  `BASIC`, was no credential (schemes are case-insensitive): the request was
+  anonymous, and behind a trusted-header realm's proxy the headers named the
+  caller instead of the request's own password being checked. Every
+  credential source now reads the scheme in any case, so a wrong password is
+  a 401 there.
+  ([#584](https://github.com/forgepkg/forge/issues/584))
+- `PATCH /admin/users/{id}` applied a service account's `description` and
+  `realm` in one transaction and `active` in another: `{"active": false,
+  "realm": "lb"}` left the account active in its new realm for a moment, and
+  a failure in the second step left the first applied. All of a request's
+  fields are now applied in one transaction, or none. The service account
+  page sent the realm with every save, so once the realm had been renamed or
+  deleted since the page loaded, saving a new description alone failed with
+  400; it now sends only what was changed. A description is also refused
+  when it holds an invisible formatting character, such as a right-to-left
+  override (U+202E) that made it read otherwise in the admin list than it
+  is; zero-width joiners, which emoji and some scripts need, stay allowed.
+  ([#585](https://github.com/forgepkg/forge/issues/585))
+- **Admin → Service accounts** showed an account a trusted-header realm names
+  as just used ("Last used") for every request the proxy's headers named it
+  in, also the ones that ran as someone else: an npm request with its own
+  Bearer token, or a docker request with a registry token. From a network the
+  load balancer admits as a service account, the account so looked in use
+  while nobody relied on it. A use is now recorded only for a request that
+  runs as the account.
+  ([#586](https://github.com/forgepkg/forge/issues/586))
+- The admin image delete (`DELETE /admin/repositories/<name>/images`) refuses
+  a query key other than `image` and `reference` with 400: a misspelt `tag=`,
+  `digest=` or `ref=` named no reference and deleted the whole image.
+  ([#595](https://github.com/forgepkg/forge/issues/595))
+- The image list of a docker group in the web UI (`GET /browse/images` of a
+  group, run again on every keystroke of a search) read each member's images
+  in `OFFSET` pages of 1,000, each grouping every image before it again, so
+  its database work grew with the square of a large proxy's images, and it
+  also read every image of the group's owning hosted members. Members are now
+  read a batch at a time by name, each batch costing only its own images,
+  and whether an owner holds an image is asked only of the images a member
+  that is no owner would list. A hosted or proxy repository listed to a
+  caller with a content selector is read the same way.
+  ([#596](https://github.com/forgepkg/forge/issues/596))
+- A NuGet package whose `.nuspec` is in UTF-16 with a byte-order mark, as
+  older packages on nuget.org hold it (`Microsoft.Web.Infrastructure` 1.0.0),
+  was refused as a malformed manifest, on push and through a proxy of
+  nuget.org. The manifest is decoded the way NuGet reads it (UTF-16 LE or BE,
+  or UTF-8 with a byte-order mark), and every other check still applies.
+  ([#597](https://github.com/forgepkg/forge/issues/597))
+- A NuGet package whose zip directory holds more entries than its end record
+  declares was stored and listed, though every NuGet client refuses it: .NET
+  reads the directory's headers until one does not match, and refuses the
+  package when it finds more than the record's count. Forge read the declared
+  count only. Such a package is now refused when it is published, proxied or
+  imported.
+  ([#598](https://github.com/forgepkg/forge/issues/598))
+- An npm tarball with data after the two zero blocks that end its archive, or
+  after the zero byte that pads its gzip stream, was refused, though npm
+  installs it; through a proxy repository such a package answered 502 for the
+  not-found TTL. Forge now ignores that data where npm (node-tar and Node's
+  zlib) ignores it. A block after a lone zero block, which npm reads as a
+  header, is still refused.
+  ([#599](https://github.com/forgepkg/forge/issues/599))
+- An npm tarball's header blocks did not count toward `npm.max_unpacked_bytes`,
+  so a tarball of very many empty entries, which inflates about a thousandfold,
+  was bounded by the upload's size alone. The header blocks now have the same
+  bound again, apart from the files' data: a package whose files fit the bound
+  is accepted as before. `dist.unpackedSize` also counted what npm does not,
+  the data of PAX headers and GNU long names and entries of types npm skips;
+  it is now the size `npm pack` reports. Versions already published keep the
+  value they were stored with.
+  ([#600](https://github.com/forgepkg/forge/issues/600))
+- One upstream operation of a proxy (a version listing, dating the package
+  delay) keeps at most 4 × `proxy.max_metadata_bytes` of documents, but a
+  document counted only once it had been downloaded, cached and decoded. With
+  an upstream serving documents near the limit, the four fetches that run at
+  once each held theirs and the copies made to cache it, beside what the
+  operation kept already: about 19 × `proxy.max_metadata_bytes` (600 MiB by
+  default) where the documentation said 4 ×. A document's bytes are now taken
+  from the operation's budget before it is read into memory, and its download
+  stops at what is left: one that does not fit is not read. An operation holds
+  at most 4 × `proxy.max_metadata_bytes` of documents, the ones it is reading
+  included, and 4/3 × more while it caches one: 5 1/3 × (171 MiB by default),
+  which `docs/deployment.md` (Memory) now says.
+  ([#601](https://github.com/forgepkg/forge/issues/601))
+- A request that was cancelled (its client went away, or its deadline passed)
+  while it waited for a database connection to begin a transaction kept its
+  place in the pool's queue, and later took a connection to begin a transaction
+  nobody used; under a saturated pool the requests still waiting queued behind
+  it, which stretched the overload. Such a request now leaves the queue at once.
+  ([#602](https://github.com/forgepkg/forge/issues/602))
+- Deleting a whole image from the web UI (or `DELETE
+  /admin/repositories/<name>/images` without a `reference`) locked every
+  manifest and tag of the image and deleted the manifests one by one in a
+  single transaction, about three statements each. For an image of tens of
+  thousands of manifests, pulls waited on those locks, each holding a database
+  connection, and a delete that ran past `server.request_timeout_seconds` was
+  rolled back, so such an image could not be deleted at all. The image is now
+  deleted 100 manifests at a time, the newest first, each batch in a
+  transaction of its own with a few statements whatever its size. Deleting one
+  manifest with what only it kept takes a few statements too.
+  ([#612](https://github.com/forgepkg/forge/issues/612))
+- A NuGet package of more than 10 000 entries was refused (`limit: … entries
+  exceeds max 10000`), whether it was published, proxied or imported from
+  Nexus, and the limit could not go much higher: to read the package's
+  manifest, Forge kept an index of every entry in memory, about half a GiB for
+  a million. It now reads the zip directory one entry at a time and inflates
+  the manifest alone, in the same memory whatever the entry count, and the
+  `[nuget]` defaults are far higher: `max_entries` 1 000 000 (was 10 000) and
+  `max_central_directory_bytes` 256 MiB (was 16 MiB). The items of a Nexus
+  import that failed on the limit are copied by **Retry failed items** on the
+  import's page.
+  ([#619](https://github.com/forgepkg/forge/issues/619))
+- On **Admin → Repositories**, the "…" menu of the last rows was cut off at
+  the table's bottom edge and made the table scroll; menus now open over the
+  page, upward when there is no room below.
+  ([#661](https://github.com/forgepkg/forge/issues/661))
+- The proxy metadata refresh logged a warning, "Docker proxies have only image
+  operations", for every Docker proxy on every pass, once a minute by default.
+  The pass now skips Docker proxies, which keep no upstream index and
+  revalidate each tag when it is pulled. Pulls were never affected.
+  ([#664](https://github.com/forgepkg/forge/issues/664))
+- A Docker proxy whose upstream lost the connection, or stalled past its
+  timeouts, in the middle of a blob of at most 1 MiB (an image config) or of
+  one sent without a `Content-Length` answered 500 and logged a storage
+  error; it answers 503, `the upstream registry is unreachable`, and logs a
+  warning. An image import's item that fails the same way names the source
+  registry as unreachable instead of reading `internal error`.
+  ([#689](https://github.com/forgepkg/forge/issues/689))
+- A docker pull of an image a content selector of the caller's grant hides
+  was refused with 403 (`DENIED`, 401 for an anonymous caller) when the
+  selector was on the repository pulled from, a group's included; through a
+  group's member it answered 404. Such an image is now not found on every
+  endpoint (manifests, blobs, tags and referrers answer 404 `NAME_UNKNOWN`),
+  as a package a selector hides is in the other formats. A request that sends
+  no credentials of its own (anonymous, or an account a trusted-header realm
+  names) still gets the 401 challenge, so a client that sends its credentials
+  only then, as containerd and Kubernetes do, pulls such an image with them. A
+  push or a delete outside the selector is still refused with 403.
+  ([#703](https://github.com/forgepkg/forge/issues/703))
+- Realms created at the same time (`POST /admin/realms`) could fail with 409
+  "realm name already exists", although every name was free, or with 500: each
+  create appended its realm at the same priority and retried only a few times
+  when another took it first. Creates now take turns on a lock and each is
+  appended after the realms before it.
+  ([#735](https://github.com/forgepkg/forge/issues/735))
+- An instance could fail to start while it imported a legacy `[oidc]` or
+  `[auth.upstream_basic]` block into its realm. This happened when a realm
+  created at the same time took the priority the import had read for the
+  `oidc` realm, or when instances booting at once all inserted the missing
+  realm. The import failed on the realm table's unique key, and the instance
+  started only after a restart. The import now takes the lock realm creates
+  take. It waits for them and appends after them, and it leaves alone a realm
+  another instance imported in the meantime.
+  ([#737](https://github.com/forgepkg/forge/issues/737))
+- An instance could fail to start on every boot while it imported a legacy
+  `[auth.upstream_basic]` block whose slot in `[auth] providers` another realm
+  held, such as a realm created through the admin API before the block was
+  added. The first import also failed when another realm held the slot the
+  built-in `local` realm moves to. The import now puts the realm after the last
+  one, leaves `local` where it is, and logs a warning that names the realm
+  holding the slot.
+  ([#739](https://github.com/forgepkg/forge/issues/739))
+- A NuGet import brought every version in listed, also those the source
+  feed had unlisted, and a version unlisted at the source after a first
+  import stayed listed in Forge on every later run. A version the feed's
+  registration lists as unlisted (nuget.org's `1900-01-01` publish time
+  counts as unlisted) is now unlisted in Forge, and one the source unlists
+  or relists later follows it on the next run. A listing changed in Forge
+  since is a conflict, decided by the import's conflict policy.
+  ([#751](https://github.com/forgepkg/forge/issues/751))
+- An import's scan failed as a whole, and every resume failed again at the
+  same place, when the source refused or failed on one package or image it
+  listed: a registry's `tags/list` answering 401 for an image the import's user
+  may not pull, or a NuGet feed or npm registry answering 403 or 500 for one
+  package. That name is now an item that fails with the source's answer, after
+  the retries of a failure that may pass, and the scan goes on with the next
+  name. Only a failure of the listing itself (a catalog, a search, `/-/all`), or
+  a source that cannot be reached at all, fails the import.
+  ([#752](https://github.com/forgepkg/forge/issues/752))
+- An import of an apt repository made with `dpkg-scanpackages ./pool` or
+  `apt-ftparchive packages ./pool` failed every package with "is no path below
+  the repository", because their index entries' `Filename` starts with `./`.
+  The import now drops a `Filename`'s `.` segments before it checks and
+  downloads the package, as apt does; a `..` is still refused.
+  ([#754](https://github.com/forgepkg/forge/issues/754))
+- Retention's `prerelease_superseded_for_days` counted only from the
+  superseding release's publication, so a prerelease published after its
+  release (a lagging CI version bump, a maintenance line's `1.9.1-rc.1` after
+  `2.0.0`) was deleted on the next run. Its clock now starts at the later of
+  the two publications: a prerelease always has its N days.
+  ([#757](https://github.com/forgepkg/forge/issues/757))
+- A long range on **Admin → Traffic** read every row of every day file of the
+  range into memory before it summed them, enough on a busy instance to have
+  it killed for want of memory. Each day file is now summed as it is read and
+  its rows dropped, and one request sums 20,000 client networks at most: past
+  them, the ones with the fewest requests drop out of the top clients, and the
+  counts of clients turn into estimates (off by about 1 %), which the page
+  marks. **Top clients** shows the requests of the networks it leaves out as
+  **Other networks**.
+  ([#759](https://github.com/forgepkg/forge/issues/759))
+- An apt proxy kept every pool file and `by-hash` copy for good, never
+  re-validated, even when it could not check it: a package no `Packages` index
+  lists (Ubuntu's `_all` packages), one cached while the index could not be
+  fetched, and `MD5Sum`, `SHA1` and `SHA512` `by-hash` copies, of which only
+  `SHA256` ones were checked. A wrong copy, from an on-path attacker on a plain
+  `http://` upstream or a package re-uploaded under its path, then gave every
+  client "Hash Sum mismatch" until the proxy was recreated. A file is now kept
+  for good only once its size and digest were checked (a `by-hash` copy against
+  the digest its path names, for every hash type), and re-validated after the
+  metadata TTL otherwise. **Invalidate cache** has the files kept for good
+  fetched again and checked anew, and an administrator can evict one with
+  **Delete cached file** on the repository's page
+  (`DELETE /admin/repositories/{name}/files?path=<path>`).
+  ([#760](https://github.com/forgepkg/forge/issues/760))
+- A writer could break a hosted apt repository's indexes for every reader:
+  packages of many components and made-up architectures took the index past
+  the 10,000 files it may hold, and from then on `InRelease`, `Packages` and
+  `key.asc` answered 500. An `Architecture` is now `all` or one dpkg knows
+  (`dpkg-architecture -L`), and a repository holds at most 8 components: an
+  upload of another architecture, or of a ninth component, answers 400
+  naming the limit, and an import reports such a package as failed.
+  ([#761](https://github.com/forgepkg/forge/issues/761))
+- An apt repository kept the `by-hash/` copies of an index for a day from
+  when that index was made, not from when a newer one replaced it: after a
+  publish into a repository whose index was more than a day old, a client
+  that had just fetched the previous `InRelease` got `404` for its by-hash
+  files, fell back to the new `Packages`, and `apt-get update` failed with
+  "Hash Sum mismatch" until it ran again. The copies now stay a day after a
+  newer index replaces theirs, as documented. Copies that no index names
+  when Forge is upgraded stay a day longer, once.
+  ([#762](https://github.com/forgepkg/forge/issues/762))
+- **Delete key** on an apt repository's signing keys deleted the key at once,
+  on the first click, though a generated secret key cannot be restored. It now
+  asks first, in a dialog that names the key's fingerprint, says that clients
+  must trust the remaining key (by its fingerprint) before this one goes, and
+  that the deletion cannot be undone.
+  ([#767](https://github.com/forgepkg/forge/issues/767))
+- An apt repository accepted an imported signing key that was expired or
+  revoked, or whose signing subkey was, and signed `InRelease` and
+  `Release.gpg` with it: `apt-get update` then failed for every client
+  (`EXPKEYSIG`, `REVKEYSIG`). The import now refuses a key whose primary key is
+  expired or revoked, with the reason, and skips an expired or revoked signing
+  subkey (refusing the key when no key that may sign is left). A key that
+  expires later is accepted, and **Signing keys** and
+  `GET /admin/repositories/{name}/signing-keys` (`expires_at`) show when. Once
+  it has expired it signs no longer: the repository's other keys sign the
+  index, and when none is left the index is not made and its files answer 503
+  with the reason until a key is added ([apt](docs/apt.md#signing-keys)).
+  ([#768](https://github.com/forgepkg/forge/issues/768))
+- Traffic: `traffic.maxmind_url` must be `https://`, since every download
+  sends the MaxMind account ID and license key there. Forge no longer starts
+  with an `http://` one, which sent them in clear, unless its host is loopback
+  (a mirror on the same machine). And **Turn off** under **Admin → Traffic →
+  Settings → Geolocation** is no longer undone by a download running at that
+  moment: the download, on whichever instance it runs, is discarded instead of
+  putting the databases back in the bucket, as is one that was started before
+  the credentials were set again.
+  ([#772](https://github.com/forgepkg/forge/issues/772))
+- An import into a read-only hosted repository is refused (409, naming the
+  deployment policy) for every format, not only raw: an npm, apt or NuGet import
+  into a repository whose deployment policy is `read_only` replaced packages,
+  moved dist-tags and set deprecations in it. An import queued before the
+  repository was made read-only fails when it runs, writing nothing.
+  ([#774](https://github.com/forgepkg/forge/issues/774))
+- Creating an import from a registry that issues bearer tokens accepted a
+  wrong password, or none, for ten minutes after an import from the same
+  registry was created with the right one: the check reused the token the
+  earlier one got, and the import failed only later, in the worker. Every
+  check now authenticates with the credentials it was given.
+  ([#775](https://github.com/forgepkg/forge/issues/775))
+- An import reported a document larger than `proxy.max_metadata_bytes`, a
+  link-local or cloud-metadata target and a redirect that does not end as "the
+  source is unreachable": the preflight answered 502, and the worker downloaded
+  the document four times before it failed. They fail at once, the preflight
+  with 400, and say what to change: the limit and its setting (for a listing
+  such as npm's `/-/all`, also naming the packages or scopes to import
+  instead), or the URL.
+  ([#777](https://github.com/forgepkg/forge/issues/777))
+- An npm import stored a version the registry listed with neither
+  `dist.integrity` nor `dist.shasum` without checking its tarball against
+  anything. Such a version now fails as its item ("the registry lists no
+  checksum for it"), and the rest of the import goes on.
+  ([#778](https://github.com/forgepkg/forge/issues/778))
+- When the traffic settings could not be read, for example while PostgreSQL
+  failed over, the traffic statistics fell back to the defaults: an instance
+  starting during the outage recorded client addresses an administrator had
+  turned off, and its hourly pruning deleted the days past the default
+  retention rather than the one set; an instance stopping wrote its last
+  minute's client addresses the same way. An instance now keeps the settings
+  it last read, and until it has read them once it writes no client address
+  and prunes nothing. A failed read of the MaxMind state after a download
+  no longer overwrites the stored account ID.
+  ([#789](https://github.com/forgepkg/forge/issues/789))
+- A Docker group whose proxy member's upstream broke off in the middle of a
+  layer, or sent a layer that does not match its digest, failed the pull: the
+  member serves the layer while it downloads it, so the failure only cut the
+  response short, and every retry asked the same member again. A member whose
+  download of a layer failed is now asked for that layer after the group's
+  other members for the next 5 minutes, so the client's retry is served by the
+  next member.
+  ([#791](https://github.com/forgepkg/forge/issues/791))
+- A local realm that accepts no passwords from clients counted each password
+  a client still sent for one of its accounts (HTTP Basic on the feeds and
+  `/v2/token`, `npm login --auth-type=legacy`) as a failed sign-in. A NuGet or
+  docker client configured with the password before the upgrade therefore
+  locked its owner out of the browser login (429) from the same network, the
+  sign-in that gets them a token. Such a password is still refused like a
+  wrong one, but no longer counts towards the lockout: nothing is checked on
+  that path. Wrong passwords for realms that check them count as before.
+  ([#795](https://github.com/forgepkg/forge/issues/795))
+- A group member scoped to package patterns made every group search ask that
+  proxy's upstream for 1,000 hits, where an unscoped proxy is asked for about
+  32. A scoped member is asked for the same window of its upstream's hits as an
+  unscoped one, and its count is estimated from the share of them its scope
+  admits; a search whose `packageid:` names no id in the member's scope does
+  not ask its upstream at all. A member with a content selector is still asked
+  for every hit.
+  ([#796](https://github.com/forgepkg/forge/issues/796))
+- An apt package's `control` file could be 1 MiB, and an index generation
+  held every list's text and copies at once, a few times each package's
+  control file per architecture: a writer's few hundred tiny packages with
+  large descriptions made every `apt-get update` OOM-kill the instance. A
+  `control` file over 64 KiB is refused with `400`, on upload and on import;
+  an index's size is checked before its lists are made, and they are made,
+  stored and dropped one at a time. A package stored before with a larger
+  `control` file is left out of the indexes (it stays in the pool) instead of
+  failing them ([apt repositories](docs/apt.md#uploading-packages)).
+  ([#797](https://github.com/forgepkg/forge/issues/797))
+- An apt proxy of an upstream without `Acquire-By-Hash` (reprepro's and
+  aptly's default, packagecloud, many vendor repositories) could serve an
+  `InRelease` and a `Packages` from two different publishes after the
+  upstream published, and `apt-get update` failed with "Hash Sum mismatch"
+  until the metadata TTL passed. Each index was re-validated on its own
+  clock. An index that the `InRelease` served lists with another size or
+  SHA-256 is now re-validated before it is served, and once `InRelease` or
+  `Release` is replaced, the distribution's other indexes (`Release.gpg`
+  too) are re-validated on their next download. Debian and Ubuntu archives,
+  which apt reads by hash, are served as before.
+  ([#798](https://github.com/forgepkg/forge/issues/798))
+- The Retention screen saves a cron-scheduled policy whose
+  `min_run_interval_seconds` is 0, as the API and the e2e tests store it, and
+  keeps the 0. It checked the minimum time between runs, a field it hides with
+  a schedule, and refused the save with no field marked.
+  ([#802](https://github.com/forgepkg/forge/issues/802))
+- Ten wrong device login codes from one network, typed by one user or
+  looked up by a malicious page opening `/device?code=…` for a signed-in
+  victim, locked every user of that network (and, without
+  `auth.trusted_proxy_cidrs`, every user of the install) out of the `/device`
+  page for five minutes. A network may now enter a hundred wrong codes per
+  five minutes, a session still ten, and a code filled in from the client's
+  link is looked up only once the user clicks **Continue**.
+  ([#803](https://github.com/forgepkg/forge/issues/803))
+- An APT package whose control member held a second `control` file (a second
+  `./control`, or `/control`) was read from the first one, while dpkg installs
+  from the last one it extracts, so the index could name another package than
+  the one installed. Such a package is refused. The control member is now read
+  to its end, within the same 8 MiB bound.
+  ([#807](https://github.com/forgepkg/forge/issues/807))
+- An administrator made under **Admin → Users → New user** or through
+  `POST /admin/users` with `"role": "admin"`, or switched to Admin on the
+  user's page, now holds the built-in `reader` role as well, as the
+  administrators the upgrade finds do. One whose identity provider or upstream
+  later takes `admin` away stays a reader, instead of being left with no
+  built-in role (Roles only) and losing all read access. Service accounts are
+  never administrators and are not given `reader`.
+  ([#812](https://github.com/forgepkg/forge/issues/812))
+- An apt package whose relationship fields (`Depends`, `Pre-Depends`,
+  `Recommends`, `Suggests`, `Enhances`, `Breaks`, `Conflicts`, `Replaces`,
+  `Provides`, `Built-Using`) do not parse with dpkg's grammar, such as
+  `Depends: libc6 libssl3`, was published and listed as it was, and `apt-get
+  update` then failed on every client of the repository; its upload or import
+  is refused with 400, naming the field.
+  ([#814](https://github.com/forgepkg/forge/issues/814))
+- The Retention screen split a protected tag glob with braces, such as
+  `{latest,stable}`, at its comma, so an image policy holding one could not be
+  saved from the screen: the server refused the halves with 400. The field now
+  splits at commas and spaces outside `{…}` and `[…]` only, and keeps such a
+  glob whole.
+  ([#816](https://github.com/forgepkg/forge/issues/816))
+- A NuGet package whose zip says it is one part of a split or spanned archive
+  was stored and listed, though no NuGet client installs it ("Split or spanned
+  archives are not supported"): an end record that names another disk for the
+  start of its central directory or whose two entry counts differ, a ZIP64
+  end record whose two entry counts differ, or a manifest whose entry starts
+  on another disk than the archive's. A push or an import of such a package
+  is now refused, and a proxy no longer stores or serves it from its
+  upstream. 2.1 refused only the first of these, and a ZIP64 record with
+  more entries on its disk than in all.
+  ([#818](https://github.com/forgepkg/forge/issues/818))
+- Reading an apt package's control file compared each of its fields with every
+  field before it, so a writer could upload a `.deb` whose 1 MiB control file
+  of about 129,000 short fields cost some 20 s of CPU, on the upload and again
+  on every index generation of its repository while that held the index lock.
+  Each field is now checked against the earlier ones in constant time, and a
+  paragraph of more than 256 fields is refused: an upload with such a control
+  file answers 400, and an apt import fails on such a `Release`. Real control
+  files, `Packages` entries and `Release` files hold a few dozen fields.
+  ([#820](https://github.com/forgepkg/forge/issues/820))
+- An apt import kept every entry of the source's `Packages` index in memory,
+  about 16 times the inflated index, so a hostile or compromised source could
+  make it take tens of GiB and get the instance killed. The entries of an
+  index may take at most 256 MiB, far above what a real index takes (Debian
+  main for amd64, about 30 MiB); the import of a larger one fails, saying so.
+  ([#821](https://github.com/forgepkg/forge/issues/821))
+- An apt proxy asked for a pool file it had not cached yet searched the
+  upstream's `Packages` index for the file's size and SHA-256 with no limit on
+  the length of a line, so an index without line breaks, from a hostile
+  upstream or from anyone on the path to an `http://` mirror, made each such
+  request hold up to 1 GiB. The proxy now reads the index a line of at most
+  256 KiB at a time, far above any real `Packages` line, and gives up on an
+  index with a longer line: the file is then fetched unverified, as when the
+  index does not list it.
+  ([#823](https://github.com/forgepkg/forge/issues/823))
+- On Kubernetes, the first start of a version whose migrations run longer than
+  the startup probe allows (five minutes; 2.2.0's migration of `component` on
+  a large install, or a migration waiting for a lock a `pg_dump` holds) never
+  finished: the probe killed the pod, the migration rolled back, and the next
+  pod waited for the killed one's locks and started it over. Forge now binds
+  its port before it migrates and answers `/healthz` meanwhile, and `/readyz`
+  and every other path with 503 until it has started, so no probe kills a
+  migrating instance and none sends it traffic. The log says `migrations still
+  running` every minute until they are done.
+  ([#825](https://github.com/forgepkg/forge/issues/825))
+- The web UI's package page of a proxy, or of a group with proxy members, asked
+  the upstream on every view once the package's listing was older than the
+  proxy's metadata TTL, one step and one member after another: the page was
+  slow, often showed less than Forge had cached, and opening it added the
+  package to the browse list. The page now answers from what Forge holds,
+  without asking the upstream, and says how old that is ("Cached 3 h ago").
+  Once that is past the metadata TTL, the page refreshes the package in the
+  background and shows what it found when it is done. Any reader of the
+  repository can also refresh the package with **Refresh from upstream**. A
+  package the proxy holds nothing of shows as not cached, with the same
+  button, instead of being fetched by looking at it.
+  ([#836](https://github.com/forgepkg/forge/issues/836))
+- `forge.worker.last_success.time` was recorded only when a worker's pass
+  succeeded, so with delta temporality
+  (`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta`) only the export
+  right after a successful pass carried it. Between the passes of a slow worker
+  the series went stale, and when a worker stalled it vanished, so the
+  `ForgeWorkerStalled` alert could not fire. It is now reported on every export
+  for every worker that has had a successful pass, with the same name, unit and
+  `forge.worker` attribute.
+  ([#874](https://github.com/forgepkg/forge/issues/874))
+- An upload of content Forge already stored, smaller than
+  `s3.multipart_threshold` (a file pushed again, a layer another image shares),
+  could fail now and then with `internal error`, the server logging a
+  `DispatchFailure` with `BrokenPipe`. The S3 backend answers the conditional
+  PUT of such an upload before it has read the body and closes the connection
+  (versitygw does, AWS S3 may), and the S3 client, still sending the body, saw
+  the broken connection instead of the answer. Such an upload is now settled by
+  looking for the object, and stores it only when it is not there.
+  ([#945](https://github.com/forgepkg/forge/issues/945))
+
+### Security
+
+- Docker: the config and layers of a deleted image, manifest or tag stayed
+  pullable by digest for as long as someone fetched them once within
+  `docker.unreferenced_blob_ttl_seconds` (24 h), since every `GET` or `HEAD`
+  of a blob no manifest references renewed its grace period: anyone who could
+  read the repository and knew a digest kept the content of a deleted image
+  alive. A fetch renews it only for a client that may push the image (a `HEAD`
+  with a push token, as `docker push` sends before it uploads a layer), so the
+  registry sweeper releases such a blob at most that TTL after it was last
+  pushed or mounted, however often it is pulled. The image page's delete
+  dialog and [docs/docker.md](docs/docker.md#retention-and-garbage-collection)
+  say what stays pullable and for how long.
+  ([#576](https://github.com/forgepkg/forge/issues/576))
+- A raw listing named entries a content selector hid from the caller: a
+  page's `next` (and its `Link` header and HTML link) was the last entry the
+  page read, hidden or not, so following `after=` walked through every hidden
+  name of a directory, in a hosted, proxy or group repository alike, and a
+  directory of hidden files alone answered `301` or an empty page rather than
+  `404` once it held more than a page of them. A page now reads on past
+  hidden entries until it holds `limit` visible ones (up to 1,000 entries),
+  its `next` is the last of them, and a directory with no visible entry is
+  not found. `npm audit` through a group, or a proxy, sent the upstream the
+  packages a selector of the caller's hid, with the proxy's credentials: an
+  audit now leaves out the packages the caller's selectors hide on any
+  repository on the way to the proxy, the proxy's own included, as it leaves
+  out reserved prefixes.
+  ([#648](https://github.com/forgepkg/forge/issues/648))
+- `npm audit` through a group told the proxy's upstream about packages under
+  reserved prefixes in three cases: the legacy audit requests (`audits/quick`
+  and `audits`, sent by npm 6, by `pnpm audit` and by npm when a bulk request
+  fails) went out unchanged, with the whole dependency tree; a nested group's
+  reserved prefixes were not applied when auditing through an outer group; and
+  a bulk request whose body was not a JSON object went out unchanged. An audit
+  through a group now leaves out the packages under the reserved prefixes of
+  every group on the way to the proxy, in a bulk request and at every depth of
+  a legacy request's tree (aliases of such packages too), and a body that
+  cannot be filtered is refused with 400, never passed on.
+  ([#650](https://github.com/forgepkg/forge/issues/650))
+- A credential-forwarding realm that accepts no passwords from clients
+  (`accept_client_passwords: false`) let its users' passwords go to the next
+  credential-forwarding realm's upstream: when one of its users signed a client
+  in with their password (HTTP Basic on the feeds and `/v2/token`,
+  `npm login --auth-type=legacy`), a credential-forwarding realm after it in the
+  realm order forwarded the name and the password to its own upstream. The
+  sign-in was refused, but the password had reached a server that is not its
+  realm's. Such a realm now keeps its accounts' names in the clients' chain:
+  their passwords are refused there like a wrong one, without counting towards
+  the sign-in lockout, and never reach another realm's upstream, as a local
+  realm's passwords never do.
+  ([#756](https://github.com/forgepkg/forge/issues/756))
+- An import accepted a source `url` or `registry_url` with credentials in it
+  (`https://user:pw@apt.example.com/debian`, as `sources.list` may write it),
+  and the import worked, since the credentials went to the source as Basic
+  auth. The password was then never sealed nor deleted on completion: it was
+  stored in plaintext with the import, returned by every view of it and shown
+  in **Admin → Repositories → Import**, and logged in the import's log lines
+  and the audit line of every imported package, file and image. Such a URL
+  is now refused with 400, as a proxy's `remote_url` is; give the
+  credentials as `username` / `password`. An import that already holds one
+  keeps it until it is deleted: check `GET /admin/repositories/{name}/imports`
+  for URLs with credentials in them, delete those imports, and change the
+  password at the source.
+  ([#790](https://github.com/forgepkg/forge/issues/790))
+- An apt proxy served a pool file whose path names no package (a file name
+  that is no `<name>_<version>_<arch>.deb` in a directory that is no package
+  name) to every reader, whatever their package selector allowed, and an
+  upstream behind Jetty or Tomcat (Nexus, Artifactory) answered such a path
+  with a package by dropping its `;` path parameters
+  (`pool/main/o/openssh;x/openssh-server_…_amd64.deb;x`). Such a pool file is
+  now only served to a reader every package is visible to, others get 404,
+  and a pool path with a `;` is not found at all.
+  ([#799](https://github.com/forgepkg/forge/issues/799))
+- A NuGet feed import now refuses a `.nupkg` that is not the id and version the
+  feed listed, and reports the item as failed. Before, a compromised or
+  misbehaving feed could serve another package's file for a version it listed:
+  the import stored that other package, and with `on_conflict: overwrite`
+  replaced a version Forge already held with the feed's bytes.
+  ([#813](https://github.com/forgepkg/forge/issues/813))
+- Forge's JSON parser, the `serde_json` crate, moves from 1.0.154 to 1.0.157
+  (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659). The parser
+  refuses a document nested deeper than 128 levels, so that a hostile one
+  cannot overflow the stack, which ends the process; a document made for it
+  got past that limit where it was read as free-form JSON, as Forge reads npm
+  request bodies (publish, login, audit), the documents of npm upstreams and
+  image manifests. The other two advisories are about uses Forge's own code
+  does not have (a raw value taken from an already parsed map, and maps with
+  boolean keys).
+  ([#941](https://github.com/forgepkg/forge/issues/941))
+- Outgoing mail: Forge's SMTP client, the `lettre` crate, moves from 0.11.25 to
+  0.11.26 (RUSTSEC-2026-0665 to RUSTSEC-2026-0669), so that a scanner no
+  longer reports it. Forge has none of the uses the five advisories are about:
+  it sends its own short messages, sets no custom headers, greets the mail
+  server with the machine's host name, and neither reads mail from files nor
+  runs as WebAssembly. With the update, an email address is refused when the
+  part after `@` is an address literal that is not an IP address, or an
+  internationalized domain that is not a valid host name, in the email
+  settings and as a user's address alike.
+  ([#941](https://github.com/forgepkg/forge/issues/941))
+- Outgoing mail: Forge's SMTP client, the `lettre` crate, moves from 0.11.23 to
+  0.11.25 (RUSTSEC-2026-0560 to RUSTSEC-2026-0565). Before, someone between
+  Forge and a mail server reached with `starttls` could forge the server's
+  replies, so that a message the server refused looked sent; a malicious or
+  impersonated server could exhaust Forge's memory with a reply that never
+  ends, or make the task sending the message panic; and a message for an
+  address with a quoted local part (`"d "@example.com`) went to another mailbox
+  (`d@example.com`). The `url` crate moves from 2.5.8 to 2.5.9
+  (RUSTSEC-2026-0592): taking the origin of a URL of thousands of nested
+  `blob:` prefixes overflowed the stack, which ends the process. Forge takes
+  the origin only of URLs an administrator enters (a proxy's remote URL, the
+  mail service's OAuth issuer) and of its own base URL. A scanner may still
+  report `curve25519-dalek` 4.1.3 (RUSTSEC-2026-0620), which apt's signing
+  keys use: the faulty AVX-512 code is compiled by a nightly Rust compiler
+  only, and Forge is built with a stable one.
+
+### Documentation
+
+- The documentation site, <https://forgepkg.github.io/forge/>, has the guides
+  of the Helm chart, the Kubernetes manifests and the monitoring examples as
+  pages under **Running Forge**, next to the deployment guide; they were only
+  READMEs under `deploy/` on GitHub.
+  ([#521](https://github.com/forgepkg/forge/issues/521))
+- The deployment guide said a service account's name is never forwarded to a
+  credential-forwarding realm's upstream. That holds only while the `local`
+  realm is enabled and comes before every such realm: behind a forwarding
+  realm, a login or Basic attempt as a service account sends the local part of
+  its name and the typed password upstream, and is then refused. The guide now
+  says so, for service accounts and invited users.
+  ([#551](https://github.com/forgepkg/forge/issues/551))
+- The comment on `server.allowed_hosts` in `forge.toml.example` advised adding
+  the name a reverse proxy rewrites `Host` to. That turns off the
+  trusted-header realms' DNS-rebinding guard, since every request then names an
+  allowed host. The comment and the deployment guide now say that the proxy
+  must forward the client's own `Host`, and that such a name must never be
+  listed.
+  ([#583](https://github.com/forgepkg/forge/issues/583))
+- Two step-by-step guides connect GitLab CI to Forge's NuGet feeds.
+  [GitLab CI with workload identity](docs/gitlab-ci.md) lets every job of a
+  project restore with a read-only role, and only the release job, on a
+  protected tag or environment, push the packages a trusted publisher names.
+  [CI with service accounts](docs/ci-service-accounts.md) does the same with a
+  read token and a release token for pipelines that cannot use workload
+  identity, and says how both methods run side by side.
+  ([#618](https://github.com/forgepkg/forge/issues/618))
+- The guides, the README and the changelog are a site,
+  <https://forgepkg.github.io/forge/>, with navigation and search, built from
+  `main`. `cargo xtask docs` builds it with mdBook (see
+  [DEVELOPMENT.md](DEVELOPMENT.md#documentation-site)), and CI checks that
+  every link of its pages goes to a page, heading or file that exists.
+  ([#622](https://github.com/forgepkg/forge/issues/622))
+- The deployment guide's web UI paths for deactivating a user and for issuing
+  an API token (**Admin → Users → \<user>**, **Admin → Service accounts →
+  \<account>**) lost their placeholders when rendered: the bare `<user>` and
+  `<account>` read as HTML tags and were dropped. The guide escapes them now.
+  ([#624](https://github.com/forgepkg/forge/issues/624))
+- The `docs/` folder on GitHub has an index, [docs/README.md](docs/README.md):
+  the guides by part, with what each covers. `cargo xtask docs` checks its
+  links and fails when it leaves out a page of the site.
+  ([#628](https://github.com/forgepkg/forge/issues/628))
+- [GitLab CI with workload identity](docs/gitlab-ci.md#every-project-on-a-runner)
+  shows how a GitLab Runner of your own runs the token exchange once for every
+  job it builds, so that the projects only ask for the ID token, and how a
+  runner can carry a service account's read token instead. A job with a
+  `before_script` of its own keeps the exchange with `!reference`.
+  ([#630](https://github.com/forgepkg/forge/issues/630))
+- [GitLab CI with workload identity](docs/gitlab-ci.md#the-runner-writes-the-nuget-configuration)
+  shows a runner that writes the NuGet configuration itself, so that projects
+  carry none: a job with an ID token gets Forge's feed and the exchanged key,
+  any other job a `NuGet.Config` kept base64-encoded in a CI/CD variable.
+  ([#632](https://github.com/forgepkg/forge/issues/632))
+- [Trusted publishing](docs/trusted-publishing.md#docker--oci-images) shows
+  how GitHub Actions and GitLab CI jobs push container images with workload
+  identity: the trusted publisher of a docker repository, which names images,
+  `docker login -u oidc` with the exchanged key, and `dotnet publish
+  -t:PublishContainer`, which needs no Docker daemon, with the credentials the
+  .NET SDK reads.
+  ([#658](https://github.com/forgepkg/forge/issues/658))
+- The guides were brought in line with the code. [CI with service
+  accounts](docs/ci-service-accounts.md) gives the CI accounts **Roles only**,
+  not **Reader**, which reads every repository. The [NuGet guide](docs/nuget.md)
+  pushes and unlists through a source of the hosted repository, since a group
+  takes no NuGet pushes. DEVELOPMENT.md lists the root key of the secret
+  encryption among the settings a server needs to start. The README and the
+  format-plugin guide describe every format as a plugin built into the server,
+  not a preview of further formats, and the format lists name apt and npm
+  where they were missing.
+
+### Known limitations
+
+- apt repositories have no groups yet, a hosted one serves one distribution,
+  and retention does not evict an apt proxy's cached files.
+  ([#176](https://github.com/forgepkg/forge/issues/176))
+- An apt upload or import refuses a package whose control member dpkg-deb
+  compressed with zstd level 20 or higher (`-Zzstd -z20`) and that is larger
+  than about 128 KiB: it declares a window of 32 MiB or more, which the
+  decoder would hold whole for each such upload. Levels up to 19 and xz at
+  any level are read ([apt repositories](docs/apt.md#limitations)).
+  ([#815](https://github.com/forgepkg/forge/issues/815))
+
 ## [2.1.2]
 
 ### Fixed
@@ -1566,7 +2820,8 @@ lists the required settings.
   `proxy.download_timeout_seconds` (1800); NuGet clients give up far
   earlier anyway.
 
-[Unreleased]: https://github.com/forgepkg/forge/compare/v2.1.2...HEAD
+[Unreleased]: https://github.com/forgepkg/forge/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/forgepkg/forge/releases/tag/v2.2.0
 [2.1.2]: https://github.com/forgepkg/forge/releases/tag/v2.1.2
 [2.1.1]: https://github.com/forgepkg/forge/releases/tag/v2.1.1
 [2.1.0]: https://github.com/forgepkg/forge/releases/tag/v2.1.0
