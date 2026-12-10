@@ -6,7 +6,6 @@ import {
   describeReason,
   describeSchedule,
   draftFromPolicy,
-  intervalFromSeconds,
   newRule,
   policyDeletes,
   policyShape,
@@ -22,13 +21,6 @@ describe('retention policy model', () => {
     expect(policyShape({ format: 'raw', kind: 'proxy' })).toBe('file')
     expect(policyShape({ format: 'docker', kind: 'hosted' })).toBe('image')
     expect(policyShape({ format: 'nuget', kind: 'group' })).toBeNull()
-  })
-
-  it('shows an interval in the largest unit that holds it', () => {
-    expect(intervalFromSeconds(86400)).toEqual({ value: '1', unit: 'days' })
-    expect(intervalFromSeconds(5400)).toEqual({ value: '90', unit: 'minutes' })
-    expect(intervalFromSeconds(7200)).toEqual({ value: '2', unit: 'hours' })
-    expect(intervalFromSeconds(90)).toEqual({ value: '90', unit: 'seconds' })
   })
 
   it('round-trips a stored policy, keeping fields the form does not know', () => {

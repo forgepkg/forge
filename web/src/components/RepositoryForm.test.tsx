@@ -5,12 +5,14 @@ import userEvent from '@testing-library/user-event'
 import type { FormatView, RepoView } from '~/api/repositories'
 import {
   DOCKER_FORMAT,
+  MAX_PACKAGE_DELAY_SECONDS,
   NPM_FORMAT,
   NUGET_FORMAT,
   RAW_FORMAT,
   RepositoryForm,
   bytesToMib,
   mibToBytes,
+  repositoryFacts,
   toCreateBody,
   toFormValues,
   toUpdateBody,
@@ -492,10 +494,11 @@ describe('package-delay overrides (#184)', () => {
       name: 'nuget-org',
       kind: 'proxy',
       remote_url: 'https://api.nuget.org/v3/index.json',
-      package_delay_seconds: '3600',
+      package_delay: '1',
+      package_delay_unit: 'hours',
       package_delay_overrides: [
-        { by: 'selector', value: ' trusted-vendors ', delay_seconds: '0' },
-        { by: 'pattern', value: 'Risky.*', delay_seconds: '1209600' },
+        { by: 'selector', value: ' trusted-vendors ', delay: '0', unit: 'days' },
+        { by: 'pattern', value: 'Risky.*', delay: '14', unit: 'days' },
       ],
     }
     expect(toCreateBody(values).package_delay_overrides).toEqual(
@@ -528,12 +531,97 @@ describe('package-delay overrides (#184)', () => {
   it('refuses an override delay out of range before any request', async () => {
     const user = userEvent.setup()
     const onSubmit = renderEdit(withOverrides)
-    const delay = screen.getByLabelText('Override 2 delay (seconds)')
+    const delay = screen.getByLabelText('Override 2 delay')
     await user.clear(delay)
     await user.type(delay, '99999999999')
     await save(user)
-    expect(await screen.findByText(/A whole number of seconds from 0/)).toBeInTheDocument()
+    expect(await screen.findByText(/A whole number from 0/)).toBeInTheDocument()
     expect(onSubmit).not.toHaveBeenCalled()
+  })
+})
+
+describe('package delay in days, hours or minutes (#948)', () => {
+  const sevenDays: RepoView = {
+    ...storedProxy,
+    package_delay_seconds: 604800,
+    package_delay_overrides: [
+      { selector: 'trusted-vendors', delay_seconds: 0 },
+      { pattern: 'Risky.*', delay_seconds: 1209600 },
+      { pattern: 'Odd.*', delay_seconds: 5400 },
+    ],
+  }
+
+  it('opens a stored delay in the largest unit that holds it, none in days', () => {
+    renderEdit(sevenDays)
+    expect(screen.getByLabelText('Delay')).toHaveValue(7)
+    expect(screen.getByLabelText('Delay unit')).toHaveValue('days')
+    expect(screen.getByLabelText('Override 1 delay')).toHaveValue(0)
+    expect(screen.getByLabelText('Override 1 delay unit')).toHaveValue('days')
+    expect(screen.getByLabelText('Override 2 delay')).toHaveValue(14)
+    expect(screen.getByLabelText('Override 2 delay unit')).toHaveValue('days')
+    expect(screen.getByLabelText('Override 3 delay')).toHaveValue(90)
+    expect(screen.getByLabelText('Override 3 delay unit')).toHaveValue('minutes')
+  })
+
+  it('sends nothing for an untouched delay, and seconds for a changed one', async () => {
+    const user = userEvent.setup()
+    const onSubmit = renderEdit(sevenDays)
+    await save(user)
+    expect(toUpdateBody(lastValues(onSubmit), sevenDays)).toEqual({})
+
+    await user.clear(screen.getByLabelText('Delay'))
+    await user.type(screen.getByLabelText('Delay'), '36')
+    await user.selectOptions(screen.getByLabelText('Delay unit'), 'hours')
+    await user.selectOptions(screen.getByLabelText('Override 2 delay unit'), 'hours')
+    await save(user)
+    expect(toUpdateBody(lastValues(onSubmit), sevenDays)).toEqual({
+      package_delay_seconds: 129600,
+      package_delay_overrides: [
+        { selector: 'trusted-vendors', delay_seconds: 0 },
+        { pattern: 'Risky.*', delay_seconds: 50400 },
+        { pattern: 'Odd.*', delay_seconds: 5400 },
+      ],
+    })
+  })
+
+  it('takes a delay of up to a year in its unit, and refuses a longer one', async () => {
+    const user = userEvent.setup()
+    const onSubmit = renderEdit(sevenDays)
+    const delay = screen.getByLabelText('Delay')
+    await user.clear(delay)
+    await user.type(delay, '366')
+    await save(user)
+    expect(await screen.findByText(/A whole number from 0/)).toBeInTheDocument()
+    expect(onSubmit).not.toHaveBeenCalled()
+
+    await user.clear(delay)
+    await user.type(delay, '365')
+    await save(user)
+    expect(toUpdateBody(lastValues(onSubmit), sevenDays)).toEqual({
+      package_delay_seconds: MAX_PACKAGE_DELAY_SECONDS,
+    })
+  })
+
+  it('refuses a part of its unit: 1.5 days is 36 hours', async () => {
+    const user = userEvent.setup()
+    const onSubmit = renderEdit(sevenDays)
+    const delay = screen.getByLabelText('Delay')
+    await user.clear(delay)
+    await user.type(delay, '1.5')
+    await save(user)
+    // The number field takes whole numbers: the browser refuses it first.
+    expect(delay).toBeInvalid()
+    expect(onSubmit).not.toHaveBeenCalled()
+  })
+
+  it('lists the delay in days', () => {
+    expect(repositoryFacts(sevenDays)).toContain('7 d package delay')
+    expect(repositoryFacts({ ...sevenDays, package_delay_seconds: 172800 })).toContain(
+      '2 d package delay',
+    )
+    expect(repositoryFacts({ ...sevenDays, package_delay_seconds: 5400 })).toContain(
+      '90 min package delay',
+    )
   })
 })
 
@@ -733,7 +821,7 @@ describe('docker repositories: create', () => {
 
     await user.selectOptions(screen.getByLabelText('Format'), 'docker')
     await user.selectOptions(screen.getByLabelText('Kind'), 'proxy')
-    expect(screen.queryByLabelText('Package delay (seconds)')).toBeNull()
+    expect(screen.queryByLabelText('Delay')).toBeNull()
     const remote = screen.getByLabelText('Remote URL')
     expect(remote).toHaveAttribute('placeholder', 'https://registry-1.docker.io')
     await user.type(screen.getByLabelText('Name'), 'docker-hub')
@@ -923,7 +1011,7 @@ describe('docker repositories: update body', () => {
     }
     const values = {
       ...lastValuesOf(dockerProxy),
-      package_delay_seconds: '3600',
+      package_delay: '3600',
       deployment_policy: 'allow_redeploy' as const,
     }
     expect(toUpdateBody(values, dockerProxy)).toEqual({})
@@ -1127,7 +1215,7 @@ describe('raw repositories', () => {
 
     await user.selectOptions(screen.getByLabelText('Format'), 'raw')
     await user.selectOptions(screen.getByLabelText('Kind'), 'proxy')
-    expect(screen.queryByLabelText('Package delay (seconds)')).toBeNull()
+    expect(screen.queryByLabelText('Delay')).toBeNull()
     expect(screen.queryByLabelText('Metadata TTL (seconds)')).toBeNull()
     await user.type(screen.getByLabelText('Name'), 'pdfium')
     await user.type(
@@ -1179,7 +1267,7 @@ describe('raw repositories', () => {
     expect(toUpdateBody(untouched, storedRaw)).toEqual({})
     expect(
       toUpdateBody(
-        { ...untouched, max_age_seconds: '', inline_content: true, package_delay_seconds: '9' },
+        { ...untouched, max_age_seconds: '', inline_content: true, package_delay: '9' },
         storedRaw,
       ),
     ).toEqual({ max_age_seconds: null, content_disposition: 'inline' })
@@ -1245,8 +1333,10 @@ describe('npm repositories', () => {
     )
     await user.type(screen.getByLabelText('Name'), 'npmjs')
     await user.type(screen.getByLabelText('Remote URL'), 'https://registry.npmjs.org')
-    await user.clear(screen.getByLabelText('Package delay (seconds)'))
-    await user.type(screen.getByLabelText('Package delay (seconds)'), '86400')
+    // A new proxy's delay is entered in days.
+    expect(screen.getByLabelText('Delay unit')).toHaveValue('days')
+    await user.clear(screen.getByLabelText('Delay'))
+    await user.type(screen.getByLabelText('Delay'), '1')
     await create(user)
 
     expect(toCreateBody(lastValues(onSubmit))).toMatchObject({

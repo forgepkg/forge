@@ -16,6 +16,9 @@ have none.
 
 `package_delay_seconds` on the proxy (Repositories → the proxy → **Package
 delay**) is how long a new version is held back: up to a year, `0` for none.
+The web UI takes it, and each override's delay, in days, hours, minutes or
+seconds, and shows a stored delay in the largest of them that holds it
+exactly: `604800` is 7 days. The admin API takes seconds.
 It counts from when the upstream published the version, where the upstream
 says so (NuGet's registration, npm's packument), otherwise from when Forge
 first saw it. A version published long ago is therefore served at its first

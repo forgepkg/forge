@@ -52,7 +52,8 @@ test('a delayed proxy version shows the delay badge and is absent from browse', 
   await page.getByLabel(/^kind$/i).selectOption('proxy')
   await page.getByLabel(/allow anonymous read/i).check()
   await page.getByLabel(/remote url/i).fill(f.upstreamIndexUrl)
-  await page.getByLabel('Package delay (seconds)').fill('3600')
+  await page.getByLabel('Delay', { exact: true }).fill('1')
+  await page.getByLabel('Delay unit', { exact: true }).selectOption('hours')
   await page.getByRole('button', { name: /create repository/i }).click()
   await expect(page).toHaveURL(new RegExp(`/manage/repositories/${proxy}`))
 
