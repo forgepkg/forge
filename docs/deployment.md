@@ -1402,26 +1402,31 @@ frontend fe_forge
 | Endpoint | Use |
 | --- | --- |
 | `GET /healthz` | Liveness. Never touches a dependency. |
-| `GET /readyz` | Readiness. PostgreSQL and S3 are each checked with a 3 s deadline; the endpoint returns 503 with the failing check names. With the [local blob cache](#local-blob-cache), an unreachable S3 is not a failure: 200 with `"status": "degraded"` and `"object_store": "degraded"`. |
+| `GET /readyz` | Readiness. PostgreSQL and S3 are each checked with a 3 s deadline; the endpoint returns 503 with the failing check names. With the [local blob cache](#local-blob-cache), an unreachable S3 is not a failure: 200 with `"status": "degraded"` and `"object_store": "degraded"`. While the server starts: 503 with `{"status": "starting"}`. |
 | `GET /version` | The running version and revision. |
 
 The image has no shell tools such as `curl`. Use your orchestrator's HTTP
 probes rather than a Docker `HEALTHCHECK`.
 
-Forge starts listening only **after** startup work is done: database
-migrations, the bucket check, the bootstrap admin, the secret-encryption
-bootstrap. On the first start of a new version (migrations) or
-against a slow database this can take a while, and `/healthz` does not answer
-until then. Give the container a **startup probe** on `/healthz` with a
-generous budget, so the liveness probe does not restart it mid-migration.
-(With the [local blob cache](#local-blob-cache), an unreachable S3 does not
-hold up the start: the bucket check is retried in the background.)
+Forge binds its port first and answers it while it does its startup work:
+database migrations, the bucket check, the bootstrap admin, the
+secret-encryption bootstrap. Meanwhile `/healthz` and `/version` answer 200,
+and `/readyz` and every other path 503 with `Retry-After` and
+`{"status": "starting"}`, so the instance gets no traffic yet. On the first
+start of a new version, migrations can take a while on a large database, or
+wait for a lock another session holds (a `pg_dump`); the probes do not
+restart the instance meanwhile, which would roll the migration back and have
+the next instance start it over. The log says `migrations still running`
+every minute until they are done. A start that fails (an unreachable
+database, a bad root key) ends the process, as before. (With the
+[local blob cache](#local-blob-cache), an unreachable S3 does not hold up the
+start: the bucket check is retried in the background.)
 
 ```yaml
 startupProbe:
   httpGet: { path: /healthz, port: 8421 }
   periodSeconds: 5
-  failureThreshold: 60      # up to 5 minutes for migrations
+  failureThreshold: 60      # until the port is bound
 livenessProbe:
   httpGet: { path: /healthz, port: 8421 }
   periodSeconds: 10

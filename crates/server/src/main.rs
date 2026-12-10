@@ -100,8 +100,28 @@ async fn main() -> anyhow::Result<()> {
 }
 
 /// Start the server and serve until the shutdown signal. An error is a
-/// failed start: nothing fails once the listener is bound.
+/// failed start: nothing fails once the app serves.
 async fn run(config: Config) -> anyhow::Result<()> {
+    // The listener is bound first, and answers while the server starts:
+    // `/healthz` 200 and everything else 503 (`health::starting_router`). A
+    // first start that migrates a large database therefore does not count
+    // against the startup probe; a pod killed in the middle of a migration
+    // would leave the next one waiting for its locks, and start it over
+    // (#825). The app takes over the same socket once it is built:
+    // connections that arrive in between wait in the backlog.
+    let bind_addr = config.server.bind_addr().context("parse server.bind")?;
+    let listener =
+        std::net::TcpListener::bind(bind_addr).with_context(|| format!("bind {bind_addr}"))?;
+    listener
+        .set_nonblocking(true)
+        .context("set the listener non-blocking")?;
+    let serve_options = forge_server::serve::ServeOptions::from_config(&config);
+    let starting = Starting::serve(
+        listener.try_clone().context("clone the listener")?,
+        serve_options,
+    )?;
+    tracing::info!(%bind_addr, "forge-server listening (starting: /healthz only)");
+
     // Database.
     let pool = forge_db::connect_with(
         &config.database.url,
@@ -110,7 +130,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
     )
     .await
     .context("connect database")?;
-    forge_db::migrate(&pool).await.context("run migrations")?;
+    migrate(&pool).await.context("run migrations")?;
 
     // Staging directory for pushes and proxy downloads: create it and remove
     // what killed processes left there. Each process stages in a locked
@@ -177,7 +197,6 @@ async fn run(config: Config) -> anyhow::Result<()> {
         .await
         .context("ensure auth realms")?;
 
-    let bind_addr = config.server.bind_addr().context("parse server.bind")?;
     // Registry (`/v2`) tokens are signed with one key shared by every
     // instance: docker.token_secret, or the install's generated key.
     let registry_keys = forge_server::registry::load_token_keys(&config, &pool, &envelope)
@@ -189,7 +208,6 @@ async fn run(config: Config) -> anyhow::Result<()> {
     forge_server::app::check_alias_hosts(&state).await?;
     let layer = principal_layer(&state)?;
     telemetry::install_live_source(&state);
-    let serve_options = forge_server::serve::ServeOptions::from_config(&state.config);
 
     // Background workers (outbox / reconciler / proxy refresh / …), each
     // supervised: a panicking loop is logged and restarted.
@@ -199,9 +217,9 @@ async fn run(config: Config) -> anyhow::Result<()> {
     let (traffic, pool) = (state.traffic.clone(), state.pool.clone());
     let app = build_router(state, layer);
 
-    let listener = tokio::net::TcpListener::bind(bind_addr)
-        .await
-        .with_context(|| format!("bind {bind_addr}"))?;
+    // The app takes the socket over from the starting server.
+    starting.stop().await;
+    let listener = tokio::net::TcpListener::from_std(listener).context("register the listener")?;
     tracing::info!(%bind_addr, "forge-server listening");
 
     forge_server::serve::serve(listener, app, serve_options, shutdown_signal()).await;
@@ -216,6 +234,60 @@ async fn run(config: Config) -> anyhow::Result<()> {
     forge_server::traffic::flush_on_shutdown(&traffic, &pool).await;
     tracing::info!("forge-server stopped");
     Ok(())
+}
+
+/// The server that answers on the listener while the app is not built yet.
+struct Starting {
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Starting {
+    fn serve(
+        listener: std::net::TcpListener,
+        options: forge_server::serve::ServeOptions,
+    ) -> anyhow::Result<Self> {
+        let listener =
+            tokio::net::TcpListener::from_std(listener).context("register the listener")?;
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(forge_server::serve::serve(
+            listener,
+            forge_server::health::starting_router(),
+            options,
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        Ok(Starting { stop, task })
+    }
+
+    /// Stop accepting, and wait for the connections it serves to finish.
+    async fn stop(self) {
+        let _ = self.stop.send(());
+        if let Err(error) = self.task.await {
+            tracing::warn!(%error, "the starting server ended with an error");
+        }
+    }
+}
+
+/// Run the migrations, logging every minute while they are still running:
+/// a migration that waits for a lock (a `pg_dump`, an instance of the
+/// previous version) says so instead of looking hung.
+async fn migrate(pool: &sqlx::PgPool) -> Result<(), sqlx::migrate::MigrateError> {
+    let started = std::time::Instant::now();
+    let migrate = forge_db::migrate(pool);
+    let mut migrate = std::pin::pin!(migrate);
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            result = &mut migrate => return result,
+            _ = tick.tick() => tracing::info!(
+                elapsed_seconds = started.elapsed().as_secs(),
+                "migrations still running; /readyz answers 503 until they are done"
+            ),
+        }
+    }
 }
 
 /// Resolve on Ctrl-C or SIGTERM for graceful shutdown. In a container the
