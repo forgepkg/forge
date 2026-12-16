@@ -61,7 +61,8 @@
 //!
 //! ## Client IP and DNS rebinding
 //! The client IP is resolved from the socket peer and **every**
-//! `X-Forwarded-For` line behind the trusted proxies, with IPv4-mapped IPv6
+//! `X-Forwarded-For` line behind the trusted proxies (as many of them as
+//! `auth.trusted_proxy_hops` counts, when it is set), with IPv4-mapped IPv6
 //! addresses canonicalized ([`forge_core::auth::client_ip`]). The
 //! trusted-header realms additionally require the request's `Host` to name
 //! this server (the host of `server.public_base_url`, of an entry of
@@ -78,6 +79,7 @@
 //! session never locks the browser out of the login page or the SPA.
 
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -169,6 +171,9 @@ pub struct PrincipalLayer {
     pub trusted_header: Option<Arc<dyn TrustedHeaders>>,
     /// Trusted proxy CIDRs for `X-Forwarded-For` resolution.
     pub trusted_proxies: Arc<Vec<IpNet>>,
+    /// How many of them a request passes (`auth.trusted_proxy_hops`); `None`
+    /// when the CIDRs alone tell a proxy from a client.
+    pub trusted_proxy_hops: Option<NonZeroU32>,
     /// Anonymous-access policy.
     pub anon: AnonSource,
     /// Session service used to check the CSRF token of cookie-authenticated
@@ -315,7 +320,12 @@ pub async fn attach_principal(
 ) -> Response {
     let peer = peer_ip(&req);
     let xff = forwarded_for(req.headers());
-    let client_ip = resolve_client_ip(peer, xff.as_deref(), &layer.trusted_proxies);
+    let client_ip = resolve_client_ip(
+        peer,
+        xff.as_deref(),
+        &layer.trusted_proxies,
+        layer.trusted_proxy_hops,
+    );
     crate::traffic::note_client(client_ip);
 
     if !req.method().is_safe()
@@ -527,6 +537,7 @@ mod tests {
             sources: Arc::new(sources),
             trusted_header: None,
             trusted_proxies: Arc::new(vec![]),
+            trusted_proxy_hops: None,
             anon: anon.into(),
             sessions: None,
             cookie_secure: false,
@@ -1086,6 +1097,39 @@ mod tests {
         )));
         let resp = ip_app(l).oneshot(req).await.unwrap();
         assert_eq!(body_string(resp).await, "198.51.100.8");
+    }
+
+    #[tokio::test]
+    async fn a_hop_count_names_a_client_inside_the_trusted_ranges() {
+        // The proxy (the loopback peer) and the client share the trusted
+        // range, as a gateway pod and a client pod share the pod network.
+        let mut l = layer(
+            vec![Box::new(StubSource {
+                outcome: SourceOutcome::NoCredentials,
+                require_header: true,
+            })],
+            AnonPolicy::All,
+        );
+        l.trusted_proxies = Arc::new(vec!["127.0.0.0/8".parse().unwrap()]);
+        let send = |l: PrincipalLayer| async move {
+            let resp = ip_app(l)
+                .oneshot(
+                    Request::builder()
+                        .uri("/")
+                        // what the client sent, then what the proxy appended
+                        .header("x-forwarded-for", "127.0.0.9, 127.0.0.7")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            body_string(resp).await
+        };
+        // By the ranges alone every hop is a proxy: the peer is the client.
+        assert_eq!(send(l.clone()).await, "127.0.0.1");
+
+        l.trusted_proxy_hops = NonZeroU32::new(1);
+        assert_eq!(send(l).await, "127.0.0.7");
     }
 
     async fn body_string(resp: Response) -> String {

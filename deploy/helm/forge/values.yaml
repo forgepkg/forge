@@ -63,6 +63,10 @@ config:
   #   # real client IP (login lockout). Admit only
   #   # the gateway with networkPolicy.from.
   #   trusted_proxy_cidrs: [10.0.0.0/8]
+  #   # The proxies a request passes (a single gateway: 1). Without it a
+  #   # client pod, whose address lies in the same pod network, is counted
+  #   # as the gateway.
+  #   trusted_proxy_hops: 1
   #   # The first administrator, created on the first start while
   #   # FORGE_AUTH__BOOTSTRAP_ADMIN__PASSWORD is set: a UPN, default
   #   # admin@example.com.

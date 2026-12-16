@@ -78,6 +78,7 @@ networkPolicy:
 config:
   auth:
     trusted_proxy_cidrs: [10.0.0.0/8]   # the gateway's pod network
+    trusted_proxy_hops: 1               # one proxy: client pods keep their own address
     bootstrap_admin:
       username: admin@example.com       # a UPN of your organization
   s3:

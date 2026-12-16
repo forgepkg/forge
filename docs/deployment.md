@@ -307,6 +307,7 @@ no quoting, and configuration errors never print their values.
 | `FORGE_AUTH__BOOTSTRAP_ADMIN__USERNAME` / `FORGE_AUTH__BOOTSTRAP_ADMIN__PASSWORD` | First start only: the initial admin, named by a [UPN](#usernames) (default `admin@example.com`), and its password. Without the password no bootstrap admin is created. |
 | `FORGE_CRYPTO__ROOT__PROVIDER` + root key | **Required**: the root key of the [secret encryption](#secret-encryption-at-rest), e.g. `FORGE_CRYPTO__ROOT__PROVIDER=env` with `FORGE_ROOT_KEY=<openssl rand -base64 32>`. |
 | `FORGE_AUTH__TRUSTED_PROXY_CIDRS` | The CIDRs of your reverse proxies, e.g. `[10.0.0.0/8]`. Without it, every request appears to come from the proxy's IP, so the login lockout sees one client, and the headers of a [trusted-header realm](#trusted-header-realms) are ignored. Every address in these ranges chooses the client IP Forge sees: a whole pod network trusts every pod in the cluster, which can then get around the login lockout. Keep the ranges as narrow as the proxies allow, and let only the proxies reach Forge (see [Reverse proxy](#reverse-proxy): on Kubernetes the Helm chart's `networkPolicy.from`, the kustomize `network-policy` component). |
+| `FORGE_AUTH__TRUSTED_PROXY_HOPS` | How many of those proxies a request passes on its way to Forge, the one that connects to Forge included, e.g. `1` behind a single gateway. Unset by default: Forge then takes every `X-Forwarded-For` address inside `trusted_proxy_cidrs` for a proxy, so a client whose own address lies in those ranges (a pod behind a gateway of the same pod network) is counted as the proxy. Set, Forge takes at most this many proxies off the header, and the address the last of them appended is the client, whatever range it lies in. Count every proxy that appends to `X-Forwarded-For`, not more: with a count too high, a client inside the ranges can name an address of its choice. Needs `FORGE_AUTH__TRUSTED_PROXY_CIDRS`. See [Reverse proxy](#reverse-proxy). |
 
 Startup refuses the known placeholder credentials (a `changeme` bootstrap
 password, `minioadmin` S3 keys, and a secret still holding a `<…>` placeholder
@@ -1072,6 +1073,25 @@ key fail to unwrap KEKs that a new instance has already re-wrapped.
   the ingress controller or gateway with a NetworkPolicy (the Helm chart's
   `networkPolicy.from`, the kustomize `network-policy` component; the CNI
   must enforce it).
+- When clients share the proxy's ranges, say how many proxies there are.
+  Forge reads `X-Forwarded-For` from the right and takes every address
+  inside `trusted_proxy_cidrs` for one more proxy. That is right for a proxy
+  with an address of its own, and wrong where the ranges hold clients too:
+  on Kubernetes a CI job's pod and the gateway's pod are both in the pod
+  network, so every request from inside the cluster is counted as the
+  gateway's (one client for the login lockout, one line in the
+  [traffic statistics](#traffic-statistics)). `FORGE_AUTH__TRUSTED_PROXY_HOPS`
+  is the number of proxies a request passes, the one that connects to Forge
+  included: `1` behind a single ingress controller or gateway, `2` when a
+  load balancer in front of it appends to `X-Forwarded-For` as well. Forge
+  then takes at most that many proxies off the header, and the address the
+  last of them appended is the client even inside the trusted ranges. An
+  address outside the ranges still ends the search at once, so a request
+  that reached an inner proxy directly is counted as its real sender. The
+  proxy must append the address it accepted the connection from, as nginx's
+  `$proxy_add_x_forwarded_for` and Envoy do; one that passes the client's
+  own header on unchanged lets the client pick its address, with or without
+  a count.
 - Allow large request bodies for package pushes and uploads under
   `/repository` (NuGet's `PUT /repository/{repo}/package`, npm publishes, apt uploads),
   for image pushes under `/v2`, where docker sends a whole layer in one
@@ -1597,7 +1617,9 @@ counts for months, consider turning **Client addresses** off.
 
 - **Client addresses are personal data.** The address is the one Forge
   resolves for the login lockout: the socket peer, or the `X-Forwarded-For`
-  of a [trusted proxy](#reverse-proxy). An IPv6 client is counted by its
+  of a [trusted proxy](#reverse-proxy). When every client inside your
+  network shows up as the proxy's address, set
+  `FORGE_AUTH__TRUSTED_PROXY_HOPS`. An IPv6 client is counted by its
   /64, and only the /64 is kept: the rest of the address is dropped before
   the request is counted. The files' `network` column holds the IPv4
   address or the IPv6 /64, and their `address` column the address the

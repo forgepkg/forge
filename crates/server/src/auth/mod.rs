@@ -1471,7 +1471,12 @@ pub(crate) fn login_client_ip(
         .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
     let xff = forwarded_for(headers);
     let trusted = state.config.trusted_proxy_cidrs().unwrap_or_default();
-    resolve_client_ip(peer, xff.as_deref(), &trusted)
+    resolve_client_ip(
+        peer,
+        xff.as_deref(),
+        &trusted,
+        state.config.auth.trusted_proxy_hops,
+    )
 }
 
 /// `POST /auth/identify` request body.
