@@ -19,6 +19,7 @@
 //! runtime and kept in the database ([`crate::auth::AuthSettings`]).
 
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::time::Duration;
 
@@ -572,6 +573,16 @@ pub struct AuthConfig {
     /// a trusted-header realm reads (from any other peer they are ignored).
     #[serde(default)]
     pub trusted_proxy_cidrs: Vec<String>,
+    /// How many of those proxies a request passes on its way here, the one
+    /// that connects to Forge included. Unset, every `X-Forwarded-For`
+    /// address inside `trusted_proxy_cidrs` is a proxy's, so a client whose
+    /// own address lies in those ranges (a pod behind a gateway in the same
+    /// pod network) counts as the proxy. Set, Forge takes at most this many
+    /// proxies off the header: the address the last of them appended is the
+    /// client, whatever range it lies in
+    /// ([`forge_core::auth::client_ip`]). Needs `trusted_proxy_cidrs`.
+    #[serde(default)]
+    pub trusted_proxy_hops: Option<NonZeroU32>,
     /// First-run bootstrap admin credentials.
     #[serde(default)]
     pub bootstrap_admin: Option<BootstrapAdmin>,
@@ -2465,7 +2476,16 @@ impl Config {
         self.validate_removed_retention_keys()?;
         // Eagerly validate the trusted CIDRs so a bad value fails at startup
         // rather than mid-request.
-        self.trusted_proxy_cidrs()?;
+        let trusted = self.trusted_proxy_cidrs()?;
+        // A hop count alone would do nothing: Forge reads X-Forwarded-For
+        // only from a trusted peer.
+        if self.auth.trusted_proxy_hops.is_some() && trusted.is_empty() {
+            return Err(ConfigError::Invalid(
+                "auth.trusted_proxy_hops counts the proxies of auth.trusted_proxy_cidrs, \
+                 which is empty: list the proxies, or remove the hop count"
+                    .into(),
+            ));
+        }
         self.validate_oidc()?;
         self.validate_auth_providers()?;
         if let Some(ba) = &self.auth.bootstrap_admin {
@@ -3521,6 +3541,7 @@ mod tests {
                 "FORGE_AUTH__TRUSTED_PROXY_CIDRS",
                 "[10.0.0.0/8,192.168.1.1]",
             );
+            jail.set_env("FORGE_AUTH__TRUSTED_PROXY_HOPS", "2");
             jail.set_env("FORGE_AUTH__BOOTSTRAP_ADMIN__USERNAME", "root@corp.example");
             jail.set_env("FORGE_AUTH__BOOTSTRAP_ADMIN__PASSWORD", "s3cret");
             jail.set_env("FORGE_REDIS__URL", "redis://localhost:6379");
@@ -3563,6 +3584,7 @@ mod tests {
                 cfg.auth.trusted_proxy_cidrs,
                 vec!["10.0.0.0/8".to_string(), "192.168.1.1".to_string()]
             );
+            assert_eq!(cfg.auth.trusted_proxy_hops, NonZeroU32::new(2));
             let ba = cfg
                 .auth
                 .bootstrap_admin
@@ -4067,6 +4089,36 @@ mod tests {
         let b: std::net::IpAddr = "192.168.1.1".parse().unwrap();
         assert!(nets[0].contains(&a));
         assert!(nets[1].contains(&b));
+    }
+
+    #[test]
+    fn trusted_proxy_hops_count_the_trusted_proxies() {
+        let cfg = Config::from_figment(fig_from_toml(MINIMAL)).expect("valid");
+        assert_eq!(cfg.auth.trusted_proxy_hops, None);
+
+        let toml = MINIMAL.replace(
+            "[auth]",
+            "[auth]\ntrusted_proxy_cidrs = [\"10.0.0.0/8\"]\ntrusted_proxy_hops = 1",
+        );
+        let cfg = Config::from_figment(fig_from_toml(&toml)).expect("valid");
+        assert_eq!(cfg.auth.trusted_proxy_hops, NonZeroU32::new(1));
+    }
+
+    #[test]
+    fn trusted_proxy_hops_without_proxies_or_of_zero_are_rejected() {
+        // No trusted proxy: the count would do nothing.
+        let toml = MINIMAL.replace("[auth]", "[auth]\ntrusted_proxy_hops = 1");
+        let err = Config::from_figment(fig_from_toml(&toml)).unwrap_err();
+        assert!(err.to_string().contains("auth.trusted_proxy_hops"), "{err}");
+        assert!(err.to_string().contains("trusted_proxy_cidrs"), "{err}");
+
+        // The peer is a proxy already: there is no count of none.
+        let toml = MINIMAL.replace(
+            "[auth]",
+            "[auth]\ntrusted_proxy_cidrs = [\"10.0.0.0/8\"]\ntrusted_proxy_hops = 0",
+        );
+        let err = Config::from_figment(fig_from_toml(&toml)).unwrap_err();
+        assert!(err.to_string().contains("trusted_proxy_hops"), "{err}");
     }
 
     #[test]

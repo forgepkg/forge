@@ -160,6 +160,13 @@ sweep_batch_size = 500            # (default: 500) rows per re-encrypt batch
 # behind them keys the login lockout), and whose headers a trusted-header realm
 # reads (from any other peer they are ignored).
 trusted_proxy_cidrs = []        # (default: [])
+# How many of those proxies a request passes, the one that connects to Forge
+# included. Unset, every X-Forwarded-For address inside trusted_proxy_cidrs is
+# taken for a proxy, so a client inside those ranges (a pod behind a gateway of
+# the same pod network) counts as the proxy. Set, the address the last counted
+# proxy appended is the client, whatever range it lies in. See
+# docs/deployment.md, "Reverse proxy".
+# trusted_proxy_hops = 1        # (default: unset)
 # Most argon2 password verifications running at once (~19 MiB and a core each);
 # more queue for a few seconds, then fail as unavailable (not counted as a
 # failed password). 0 = the number of available CPUs.

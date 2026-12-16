@@ -88,6 +88,7 @@ pub fn principal_layer(state: &AppState) -> anyhow::Result<PrincipalLayer> {
             pool.clone(),
         ))),
         trusted_proxies: Arc::new(trusted),
+        trusted_proxy_hops: state.config.auth.trusted_proxy_hops,
         anon: AnonSource::Settings(state.auth_settings.clone()),
         // Cookie-authenticated mutations must carry the session's CSRF token.
         sessions: Some(state.sessions.clone()),

@@ -113,7 +113,9 @@ adjust:
 - the host in `FORGE_SERVER__PUBLIC_BASE_URL` and the Ingress patch, and the
   `forge-tls` certificate Secret (or a cert-manager annotation);
 - `FORGE_AUTH__TRUSTED_PROXY_CIDRS`: the pod network of your ingress
-  controller or gateway, so Forge sees the real client IP;
+  controller or gateway, so Forge sees the real client IP, and
+  `FORGE_AUTH__TRUSTED_PROXY_HOPS` (`1` behind a single proxy), so a client
+  pod of that network is not counted as the proxy;
 - the namespace in the NetworkPolicy patch: that of your ingress controller
   (or your gateway's data plane), the only pods that may reach Forge;
 - the S3 endpoint, region and bucket (on AWS, create the bucket beforehand;
