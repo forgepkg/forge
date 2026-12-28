@@ -731,6 +731,7 @@ describe('repository update body (M2)', () => {
 
 /** The docker options an untouched NuGet body must never carry. */
 const DOCKER_FIELDS = [
+  'additional_names',
   'host',
   'immutable_tags',
   'latest_mutable',
@@ -895,6 +896,29 @@ describe('docker repositories: create', () => {
     })
     expect(body).not.toHaveProperty('immutable_tags')
     expect(body).not.toHaveProperty('host')
+    expect(body).not.toHaveProperty('additional_names')
+  })
+
+  it('docker group: sends its additional names, each checked like a name', async () => {
+    const user = userEvent.setup()
+    const onSubmit = renderCreate()
+
+    await user.selectOptions(screen.getByLabelText('Format'), 'docker')
+    await user.selectOptions(screen.getByLabelText('Kind'), 'group')
+    await user.type(screen.getByLabelText('Name'), 'docker-group')
+    const names = screen.getByLabelText('Additional names')
+    await user.type(names, 'registry, Images')
+    await create(user)
+    expect(onSubmit).not.toHaveBeenCalled()
+    expect(screen.getByRole('alert')).toHaveTextContent(/^Images: .*lowercase/)
+
+    await user.clear(names)
+    await user.type(names, 'registry, images')
+    await create(user)
+    expect(toCreateBody(lastValues(onSubmit))).toMatchObject({
+      name: 'docker-group',
+      additional_names: ['registry', 'images'],
+    })
   })
 
   it('blocks an uppercase docker name and an invalid host inline', async () => {
@@ -987,6 +1011,33 @@ describe('docker repositories: update body', () => {
     expect(toUpdateBody(lastValues(onSubmit), storedDocker)).toEqual({
       host: 'registry.example.com',
     })
+  })
+
+  it('sends changed additional names as the whole list, [] when emptied', async () => {
+    const named = { ...storedDocker, additional_names: ['registry', 'images'] }
+    const user = userEvent.setup()
+    const onSubmit = renderEdit(named)
+    const names = screen.getByLabelText('Additional names')
+    expect(names).toHaveValue('registry, images')
+    await save(user)
+    expect(toUpdateBody(lastValues(onSubmit), named)).toEqual({})
+
+    await user.type(names, ', docker')
+    await save(user)
+    expect(toUpdateBody(lastValues(onSubmit), named)).toEqual({
+      additional_names: ['registry', 'images', 'docker'],
+    })
+
+    await user.clear(names)
+    await save(user)
+    expect(toUpdateBody(lastValues(onSubmit), named)).toEqual({ additional_names: [] })
+  })
+
+  it('lists the additional names with the repository', () => {
+    expect(
+      repositoryFacts({ ...storedDocker, additional_names: ['registry', 'images'] }),
+    ).toContain('also named registry, images')
+    expect(repositoryFacts(storedDocker).join()).not.toContain('also named')
   })
 
   it('diffs immutable_tags / latest_mutable', async () => {
@@ -1082,6 +1133,7 @@ describe('docker repositories: update body', () => {
         {
           ...lastValuesOf(storedProxy),
           host: 'docker.example.com',
+          additional_names: 'registry',
           writable_member: 'x',
           immutable_tags: true,
         },

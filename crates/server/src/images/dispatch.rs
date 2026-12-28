@@ -5,12 +5,13 @@
 //! service, [`super::auth`]) and `/v2/_catalog` (refused) itself. Any other
 //! path goes to the format ([`FormatSpec::image_path`]), which splits off
 //! the name the client wrote and says what the request needs; the host
-//! resolves the name (by path, `<repository>/<image>`, or on a repository's
-//! own host, `config.host`), authorizes it (RBAC and package selectors on
-//! the image, a registry token's scope), picks where a change lands (a
-//! group's writable member) and refuses an offline repository. Then the
-//! format's `handle` and `render` decide the response, round by round,
-//! with the image queries this module answers from the store and the
+//! resolves the name (by path, `<repository>/<image>`, under the
+//! repository's name or an additional one, `config.additional_names`, or on
+//! a repository's own host, `config.host`), authorizes it (RBAC and package
+//! selectors on the image, a registry token's scope), picks where a change
+//! lands (a group's writable member) and refuses an offline repository.
+//! Then the format's `handle` and `render` decide the response, round by
+//! round, with the image queries this module answers from the store and the
 //! actions it performs (serving a blob or a manifest). What the host
 //! refuses, the format answers in its words
 //! ([`FormatSpec::image_error`]), with the host's challenge.
@@ -398,9 +399,11 @@ impl Registry {
 
     /// The repository and image a `<name>` addresses: on a repository's own
     /// host the whole name is the image; otherwise the first component names
-    /// the Forge repository and the rest the image. `None` for an unknown
-    /// repository, or one of another format. The name is in the format's
-    /// grammar already.
+    /// the Forge repository, by its name or an additional one
+    /// (`config.additional_names`), and the rest the image. The target keeps
+    /// the name as written: a token's scope, a challenge and a `Location`
+    /// name it as the client does. `None` for an unknown repository, or one
+    /// of another format. The name is in the format's grammar already.
     pub(crate) async fn resolve(&self, site: &Site, name: &str) -> ImgResult<Option<Target>> {
         if let Some(repo) = &site.host_repo {
             forge_traffic::note_repository(&repo.name);
@@ -416,8 +419,13 @@ impl Registry {
                 hint: Some("use <forge-repository>/<image>".into()),
             }));
         };
-        let repo = repository_dao::find_repository_by_name(&self.inner.pool, repo_name).await?;
-        let repo = repo.filter(|r| self.serves(r));
+        let pool = &self.inner.pool;
+        let repo = match repository_dao::find_repository_by_name(pool, repo_name).await? {
+            Some(repo) => self.serves(&repo).then_some(repo),
+            None => {
+                oci_dao::find_repository_by_additional_name(pool, repo_name, self.format()).await?
+            }
+        };
         if let Some(repo) = &repo {
             forge_traffic::note_repository(&repo.name);
         }

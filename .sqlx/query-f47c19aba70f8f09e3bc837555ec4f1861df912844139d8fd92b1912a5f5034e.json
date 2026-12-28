@@ -1,0 +1,36 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT n.name AS \"name!\", r.name AS repository\n        FROM unnest($2::text[]) WITH ORDINALITY AS n (name, position)\n        JOIN repository r\n          ON r.id <> $1 AND (r.name = n.name OR r.config->'additional_names' ? n.name)\n        ORDER BY n.position, r.id\n        LIMIT 1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "repository",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "repository",
+            "name": "name"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null,
+      false
+    ]
+  },
+  "hash": "f47c19aba70f8f09e3bc837555ec4f1861df912844139d8fd92b1912a5f5034e"
+}

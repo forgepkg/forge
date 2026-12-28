@@ -101,6 +101,60 @@ where
     .await
 }
 
+/// Hold off every other transaction that names a repository (creates or
+/// updates one) until this one ends, so that [`find_name_conflict`] still
+/// holds when it commits: `repository.name` is unique by itself, but nothing
+/// in the schema keeps it apart from the additional names
+/// ([`Repository::additional_names`]). A transaction-scoped advisory lock;
+/// take it before the first write.
+pub async fn lock_repository_names<'e, E>(executor: E) -> sqlx::Result<()>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    sqlx::query!("SELECT pg_advisory_xact_lock(hashtextextended('forge.repository_names', 0))")
+        .execute(executor)
+        .await?;
+    Ok(())
+}
+
+/// A name two repositories would answer to ([`find_name_conflict`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameConflict {
+    /// The name asked for.
+    pub name: String,
+    /// The repository that has it, as its name or an additional one.
+    pub repository: String,
+}
+
+/// The first of `names` (a repository's name and its additional names) that
+/// a repository other than `id` already answers to, by its own name or an
+/// additional one, whatever its format. Ask in the transaction that writes
+/// them, under [`lock_repository_names`].
+pub async fn find_name_conflict<'e, E>(
+    executor: E,
+    id: i64,
+    names: &[String],
+) -> sqlx::Result<Option<NameConflict>>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    sqlx::query_as!(
+        NameConflict,
+        r#"
+        SELECT n.name AS "name!", r.name AS repository
+        FROM unnest($2::text[]) WITH ORDINALITY AS n (name, position)
+        JOIN repository r
+          ON r.id <> $1 AND (r.name = n.name OR r.config->'additional_names' ? n.name)
+        ORDER BY n.position, r.id
+        LIMIT 1
+        "#,
+        id,
+        names,
+    )
+    .fetch_optional(executor)
+    .await
+}
+
 /// Find a repository by its unique name, on a pool or on a connection (in a
 /// transaction).
 pub async fn find_repository_by_name<'e, E>(
