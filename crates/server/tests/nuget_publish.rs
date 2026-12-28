@@ -40,9 +40,18 @@ fn multipart_body(preamble: &[u8], package: &[u8]) -> Vec<u8> {
 }
 
 async fn push(srv: &TestServer, repo: &str, body: reqwest::Body) -> reqwest::Response {
+    push_as(srv, &srv.admin_token().await, repo, body).await
+}
+
+async fn push_as(
+    srv: &TestServer,
+    key: &str,
+    repo: &str,
+    body: reqwest::Body,
+) -> reqwest::Response {
     srv.client()
         .put(format!("{}/repository/{repo}/package", srv.base_url))
-        .header("X-NuGet-ApiKey", srv.admin_token().await)
+        .header("X-NuGet-ApiKey", key)
         .header(
             "content-type",
             format!("multipart/form-data; boundary={BOUNDARY}"),
@@ -414,6 +423,68 @@ async fn a_group_changes_nothing_in_its_writable_repository() {
             "{state}"
         );
         assert_eq!(listed(&srv, &repo, &lower).await, json!(true), "{state}");
+    }
+}
+
+/// A selector on the caller's grant for a NuGet group (#651): the group
+/// takes no push, unlist or relist, whether the selector includes the
+/// package or not, while the caller makes the same changes on the hosted
+/// member directly.
+#[tokio::test]
+async fn a_group_with_a_selector_changes_nothing_and_its_member_does() {
+    use reqwest::Method;
+
+    let srv = common::start().await;
+    let (u, p) = srv.admin_basic();
+    let repo = hosted_repo(&srv).await;
+    let group = format!("nugrp{}", unique());
+    for (path, body) in [
+        (
+            String::new(),
+            json!({"name": group, "kind": "group", "writable_member": repo}),
+        ),
+        (
+            format!("/{group}/members"),
+            json!({"member": repo, "priority": 10}),
+        ),
+    ] {
+        let resp = srv
+            .client()
+            .post(format!("{}/admin/repositories{path}", srv.base_url))
+            .basic_auth(&u, Some(&p))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+    let selector = srv.create_selector(&["teama.*"]).await;
+    let caller = srv.caller().await;
+    srv.grant_role(
+        caller.id,
+        &[(&group, "read", Some(selector)), (&repo, "delete", None)],
+    )
+    .await;
+
+    for id in ["TeamA.Lib", "TeamB.Lib"] {
+        let lower = id.to_lowercase();
+        let package = || multipart_body(b"", &common::make_nupkg(id, "1.0.0")).into();
+        let resp = push_as(&srv, &caller.token, &group, package()).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{id}");
+        assert_eq!(versions(&srv, &repo, &lower).await.0, StatusCode::NOT_FOUND);
+
+        let resp = push_as(&srv, &caller.token, &repo, package()).await;
+        assert_eq!(resp.status(), StatusCode::CREATED, "{id}");
+        for (method, made, is_listed) in [
+            (Method::DELETE, StatusCode::NO_CONTENT, false),
+            (Method::POST, StatusCode::OK, true),
+        ] {
+            let change = |repo| change(&srv, &caller.token, method.clone(), repo, id, "1.0.0");
+            assert_eq!(change(&group).await, StatusCode::NOT_FOUND, "{id}");
+            assert_eq!(listed(&srv, &repo, &lower).await, json!(!is_listed), "{id}");
+            assert_eq!(change(&repo).await, made, "{id}");
+            assert_eq!(listed(&srv, &repo, &lower).await, json!(is_listed), "{id}");
+        }
     }
 }
 

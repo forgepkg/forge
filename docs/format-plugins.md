@@ -154,7 +154,10 @@ in this order:
      the rest), never for a GET. The repository must be hosted, or a group
      with a writable member (where they go), its deployment policy must not
      be read-only, and the caller must present an API token or a workload
-     identity.
+     identity. Through a group the caller also needs read on the group for
+     the package, content selectors included: outside them a publish is
+     refused (403) and a change answers like one of an unknown package
+     (404).
    - `auth`: a login, a logout or a `whoami`, performed by the host; the
      format renders the outcome (`auth_response`).
    - `forward`: a POST to the repository's upstream (a proxy's, or a
@@ -829,5 +832,6 @@ The contract grew for it too, and every piece is general:
   documents fetched with an `Accept` of their own, and a Bearer token for a
   registry that wants one.
 - **Groups**: a writable member, where publishes and changes through the
-  group go, and reserved prefixes in the format's own words (`@acme` is the
-  scope `@acme/`, `reserved_prefix`).
+  group go (with read on the group for the package, selector included, and
+  the permission on that member), and reserved prefixes in the format's own
+  words (`@acme` is the scope `@acme/`, `reserved_prefix`).

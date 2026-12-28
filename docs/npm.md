@@ -166,7 +166,8 @@ at the web login is not a publishing credential); CI jobs can use a
 [trusted publishing](trusted-publishing.md#npm) token instead: npm 11.5.1+
 automatically exchanges GitHub Actions or GitLab CI (including self-hosted
 GitLab) identity tokens, with no stored `_authToken`. Publishing to a
-group goes to its writable member.
+group goes to its writable member, and needs **read** on the group for the
+package as well ([Group repositories](#group-repositories)).
 
 Forge checks what it stores:
 
@@ -304,7 +305,12 @@ A group serves its members, by priority:
   hosted member has;
 - the **writable member**, a hosted npm repository that is also a member,
   takes publishes, dist-tag changes, deprecations and unpublishing through
-  the group; without one they are refused;
+  the group; without one they are refused. The caller needs **read** on the
+  group and the change's own level on that member (**write**, or **delete**
+  to unpublish), each for the package: a content selector on the grant for
+  the group applies as well as one on the member's. Outside the group's, a
+  publish is refused (`403`), and any other change answers as for a package
+  that does not exist (`404`);
 - a member's **packages** scope what the group asks it about (below).
 
 ### Scoping a member to its packages
