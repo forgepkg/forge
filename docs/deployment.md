@@ -1635,15 +1635,54 @@ Requests counted before Forge 2.3 have neither area nor URL: they stay
 together as **No repository** until they expire.
 
 Each instance counts its requests in memory, by day (UTC), repository (or
-URL and status) and client network, and writes them to Forge's bucket once a minute, as one
-Parquet file per instance and day:
-`traffic/v1/days/<date>/<instance>.parquet`, a row per repository or URL and
-client with its country, autonomous system, requests and bytes sent. Every
-instance writes files of its own, so the page reads the files of all of
+URL and status) and client network, and writes them to Forge's bucket as
+Parquet files, a row per repository or URL and client with its country,
+autonomous system, requests and bytes sent:
+
+- `traffic/v1/days/<date>/<instance>.parquet`, the **day file**: one
+  instance's whole day. It is written once an hour while the day lasts, right
+  after the day's end, and when the instance shuts down.
+- `traffic/v1/days/<date>/minutes/<instance>/<number>.parquet`, the **minute
+  files**: what the instance counted since the file before, written once a
+  minute. The day file takes their place, and they are deleted a minute after
+  it was written.
+
+Every instance writes files of its own, so the page reads the files of all of
 them from the bucket and sums them: it needs no Redis and no call between
-instances. The files are plain Parquet, so DuckDB, pandas or Spark read them
-too. Files written before Forge 2.3 have no `area`, `path` and `status`
-columns: to read them together with newer ones in DuckDB, pass
+instances. A request that is in the day file and still in a minute file is
+counted once.
+
+The files are plain Parquet, so DuckDB, pandas or Spark read them too. Read
+the day files alone (`traffic/v1/days/*/*.parquet`): they never hold a request
+twice, and lack today's last hour at most. Do not add the minute files up with
+them, since for a minute both hold the same requests; a day file names the
+last minute file it holds in its Parquet metadata, as `forge.minutes`. An
+instance that is killed leaves its last minute files, an hour's at most: the
+page counts them until the day expires, but no day file gets them. This
+DuckDB query reads the requests of a day with them, each once:
+
+```sql
+WITH held AS (
+  SELECT parse_filename(file_name, true) AS instance,
+         decode(value)::INT AS minutes
+  FROM parquet_kv_metadata('s3://forge/traffic/v1/days/2026-10-30/*.parquet')
+  WHERE decode(key) = 'forge.minutes'
+), later AS (
+  SELECT *
+  FROM read_parquet('s3://forge/traffic/v1/days/2026-10-30/minutes/*/*.parquet',
+                    filename = true)
+  WHERE parse_filename(filename, true)::INT > coalesce(
+    (SELECT minutes FROM held
+     WHERE instance = parse_filename(parse_dirpath(filename))), 0)
+)
+SELECT * FROM 's3://forge/traffic/v1/days/2026-10-30/*.parquet'
+UNION ALL BY NAME
+SELECT * EXCLUDE filename FROM later;
+```
+
+(It fails when the day has no minute files: then the day files have
+everything.) Files written before Forge 2.3 have no `area`, `path` and
+`status` columns: to read them together with newer ones in DuckDB, pass
 `union_by_name = true`.
 
 Requests and client addresses are recorded unless an administrator turns
@@ -1670,7 +1709,7 @@ stays until it expires.
   With **Client addresses** off, requests are still counted by repository,
   country and autonomous system: the address is looked up in memory and
   dropped before anything is written, and both columns stay empty.
-- **Accuracy.** Today fills in as the instances write it, once a minute. An
+- **Accuracy.** On the page, today fills in as the instances write it, once a minute. An
   instance that stops writes what it counted on a graceful shutdown; one
   that is killed loses its last minute. An instance counts from when it has
   read these settings, right after it starts. Past 500,000 clients a day on one
@@ -2027,6 +2066,16 @@ away, so a bucket copied *later* could already lack them. Either:
 Objects written after the database snapshot are harmless: nothing in the
 restored database references them. They only use storage.
 
+The [traffic statistics](#traffic-statistics) under `traffic/` are not part of
+that unit: the database references none of them, and their old versions are
+not needed for a restore. Their files are replaced and deleted all day, so in
+a versioned bucket expire their noncurrent versions after a day, however long
+the others are kept ([lifecycle rules](#s3-bucket-lifecycle), below). Restoring
+the bucket to an earlier point, leave `traffic/` as it is: the versions of that
+time are gone, and removing the current ones would lose the statistics (and
+the [geolocation databases](#countries-and-networks-maxmind), until they are
+downloaded or uploaded again).
+
 Keep the secret-encryption root key with the backup set, stored separately
 from it.
 
@@ -2051,9 +2100,34 @@ incomplete multipart uploads, for example after one day:
 
 (`aws s3api put-bucket-lifecycle-configuration --bucket forge
 --lifecycle-configuration file://lifecycle.json`; MinIO and Ceph RGW accept
-the same rule.) Do not add expiration rules for current objects: Forge's own
-garbage collection decides when a blob may go, and Forge deletes the
-[traffic statistics](#traffic-statistics) past their retention itself.
+the same rule.) The command replaces all the rules the bucket has, so put
+every rule in one file.
+
+If the bucket is versioned, add a rule that expires the noncurrent versions
+under `traffic/` after a day. Every instance writes its
+[traffic statistics](#traffic-statistics) there once a minute and deletes the
+minutes' files again every hour: about 1,500 noncurrent versions a day and
+instance, and as many delete markers, that nothing needs and that otherwise
+stay as long as the bucket keeps noncurrent versions. They hold client
+addresses too, which without this rule outlive the retention set in
+**Admin → Traffic → Settings**. As another entry of `Rules`:
+
+```json
+{
+  "ID": "expire-old-traffic-statistics",
+  "Status": "Enabled",
+  "Filter": { "Prefix": "traffic/" },
+  "NoncurrentVersionExpiration": { "NoncurrentDays": 1 },
+  "Expiration": { "ExpiredObjectDeleteMarker": true }
+}
+```
+
+(`ExpiredObjectDeleteMarker` removes the markers of deleted files once their
+versions are gone; it expires no current file.)
+
+Do not add expiration rules for current objects: Forge's own garbage
+collection decides when a blob may go, and Forge deletes the traffic
+statistics past their retention itself.
 
 To restore: stop every Forge instance, restore PostgreSQL, restore the bucket
 as described above, then start Forge. Practise this before you need it.

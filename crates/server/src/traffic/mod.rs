@@ -16,7 +16,8 @@
 //!   and drops what it counted since the last one when it finds recording
 //!   turned off. An instance counts nothing before it has read them.
 //! * The worker flushes once a minute, a couple of seconds after the minute
-//!   turns; it loads the geolocation databases from the bucket when they
+//!   turns: a small file, and with an hour's first flush the whole day's
+//!   ([`forge_traffic::layout`]). It loads the geolocation databases from the bucket when they
 //!   change ([`GEO_REFRESH_INTERVAL`]), and about once an hour, at a random
 //!   offset per instance, prunes and downloads the databases from MaxMind
 //!   when they are due ([`maxmind`]).
@@ -261,8 +262,8 @@ pub fn spawn_worker(state: AppState) -> JoinHandle<()> {
     })
 }
 
-/// Write what this instance counted and has not written yet, before it
-/// exits: at most [`SHUTDOWN_FLUSH`].
+/// Write what this instance counted and has not written yet, and its whole
+/// day files, before it exits: at most [`SHUTDOWN_FLUSH`].
 pub async fn flush_on_shutdown(traffic: &Traffic, pool: &PgPool) {
     let flush = async {
         // Bounded, so that a database that does not answer leaves the time
@@ -271,7 +272,7 @@ pub async fn flush_on_shutdown(traffic: &Traffic, pool: &PgPool) {
             .await
             .unwrap_or_else(|_| traffic.applied());
         match settings {
-            Some(settings) => traffic.flush(&settings, Utc::now()).await,
+            Some(settings) => traffic.flush_last(&settings, Utc::now()).await,
             // Never read: nothing was counted.
             None => FlushReport::default(),
         }

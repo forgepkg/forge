@@ -14,8 +14,10 @@
 //!   repository ([`note_repository`]) fill it in.
 //! * **Flushing** ([`Flusher`]) runs once a minute on every instance: it
 //!   locates the client networks in the geolocation databases ([`geo`]) and
-//!   rewrites the instance's file of the day ([`layout`]), named after the
-//!   process ([`instance_id`]), so instances never write the same object.
+//!   writes what the minute counted as a small file, and once an hour the
+//!   instance's whole file of the day in their place ([`layout`]). Both are
+//!   named after the process ([`instance_id`]), so instances never write the
+//!   same object.
 //! * **Reading** ([`query`]) lists the files of a range of days in the
 //!   object store, reads them (cached by ETag) and sums them: the view over
 //!   all instances needs no call between them.
@@ -117,9 +119,28 @@ impl Traffic {
         settings: &TrafficSettings,
         now: chrono::DateTime<chrono::Utc>,
     ) -> FlushReport {
+        self.write(settings, now, false).await
+    }
+
+    /// The last [`Self::flush`] before the process exits: it leaves whole day
+    /// files.
+    pub async fn flush_last(
+        &self,
+        settings: &TrafficSettings,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> FlushReport {
+        self.write(settings, now, true).await
+    }
+
+    async fn write(
+        &self,
+        settings: &TrafficSettings,
+        now: chrono::DateTime<chrono::Utc>,
+        last: bool,
+    ) -> FlushReport {
         let mut flusher = self.flusher.lock().await;
         flusher
-            .flush(self.recorder.drain(), settings, &self.geo, now)
+            .flush(self.recorder.drain(), settings, &self.geo, now, last)
             .await
     }
 }
