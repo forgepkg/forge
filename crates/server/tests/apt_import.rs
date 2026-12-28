@@ -17,7 +17,8 @@
 //!   `./` (`dpkg-scanpackages ./pool`) is resolved below the repository; an index that does not match
 //!   `Release` fails the scan; a version Forge holds with other bytes
 //!   follows `on_conflict`, decided without a download; a dry run writes
-//!   nothing;
+//!   nothing; an import resumed after the index it stopped in changed
+//!   records every package of it;
 //! * the preflight's refusals.
 //!
 //! A real Nexus and a static repository made with `dpkg-scanpackages` and
@@ -713,6 +714,103 @@ async fn apt_import_from_a_static_repository_checks_every_package_and_index() {
         .unwrap();
     let resp = request(&srv, &dst, unsigned).await;
     assert_eq!(resp.status(), 201, "{}", resp.text().await.unwrap());
+}
+
+/// An import that stopped in the middle of an index the source changed
+/// since reads that index from its start: entries that moved up are not
+/// skipped (#776). An index that is the same is continued.
+#[tokio::test]
+async fn apt_import_resumed_after_the_index_changed_records_every_package() {
+    let srv = forge().await;
+    let mirror = Mirror::start().await;
+    // More packages than a page of the scan records (500).
+    let names: Vec<String> = (0..520).map(|n| format!("tool{n:03}")).collect();
+    let publish = |names: &[String]| {
+        let stanzas: Vec<String> = names
+            .iter()
+            .map(|name| {
+                stanza(
+                    &control(name, "1.0", "amd64", "utils", "It greets."),
+                    &format!("pool/main/t/{name}/{name}_1.0_amd64.deb"),
+                    10,
+                    &sha256(name.as_bytes()),
+                )
+            })
+            .collect();
+        mirror.index("main", "amd64", &stanzas);
+        mirror.release(None);
+    };
+    let recorded = async |repo: &str, id: i64| -> Vec<String> {
+        let mut names: Vec<String> = items(&srv, repo, id)
+            .await
+            .iter()
+            .map(|i| i["name"].as_str().unwrap().replace(":amd64", ""))
+            .collect();
+        names.sort();
+        names
+    };
+    let pool = &srv.state.pool;
+
+    for changed in [true, false] {
+        publish(&names);
+        let dst = format!("apt-resumed-{}", unique());
+        apt_repo(&srv, &dst).await;
+        // The scan stops once its first page is recorded: the second one's
+        // items are refused.
+        sqlx::raw_sql(
+            "ALTER TABLE repository_import_item
+             ADD CONSTRAINT second_page CHECK (name <> 'tool510:amd64') NOT VALID",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let stopped = import(
+            &srv,
+            &dst,
+            json!({
+                "url": mirror.url, "distribution": "bookworm", "dry_run": true,
+                "username": USER, "password": PASSWORD,
+            }),
+        )
+        .await;
+        sqlx::raw_sql("ALTER TABLE repository_import_item DROP CONSTRAINT second_page")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(stopped["state"], "failed", "{stopped}");
+        let id = stopped["id"].as_i64().unwrap();
+        assert_eq!(recorded(&dst, id).await, names[..500]);
+
+        if changed {
+            // Three packages of the first page are gone: the first three of
+            // the second page are in the first now.
+            publish(&names[3..]);
+        } else {
+            // Recorded by the first page alone: read again, it would be back.
+            sqlx::query(
+                "DELETE FROM repository_import_item WHERE import_id = $1 AND name = 'tool007:amd64'",
+            )
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        let resumed = admin(
+            &srv,
+            reqwest::Method::POST,
+            &format!("/admin/repositories/{dst}/imports/{id}/resume"),
+            None,
+        )
+        .await;
+        assert_eq!(resumed.status(), 200, "{}", resumed.text().await.unwrap());
+        let done = run(&srv, &dst, id).await;
+        assert_eq!(done["state"], "completed", "{done}");
+        let mut expected = names.clone();
+        if !changed {
+            expected.remove(7);
+        }
+        assert_eq!(recorded(&dst, id).await, expected, "changed: {changed}");
+    }
 }
 
 #[tokio::test]
