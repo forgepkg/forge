@@ -2,8 +2,8 @@
 //! (Postgres + versitygw via the shared harness), or
 //! `FORGE_TEST_DATABASE_URL` / `FORGE_TEST_S3_ENDPOINT`.
 //!
-//! Requests are counted by day, repository and client network, written to
-//! the object store by a flush and read back by the admin API; the
+//! Requests are counted by day, repository (or area outside them) and client
+//! network, written to the object store by a flush and read back by the admin API; the
 //! geolocation databases are downloaded from a mock of MaxMind's download
 //! service, stored in the bucket and used to locate the clients.
 
@@ -136,6 +136,22 @@ async fn requests_are_counted_by_day_repository_and_client() {
         .await
         .unwrap();
 
+    // Requests to no repository: a password sign-in (refused), the login
+    // page's options twice, a page of the web UI and the registry's check.
+    client
+        .post(format!("{}/auth/login", srv.base_url))
+        .json(&json!({"username": "nobody@example.com", "password": "wrong"}))
+        .send()
+        .await
+        .unwrap();
+    for path in ["/auth/login-options", "/auth/login-options", "/", "/v2/"] {
+        client
+            .get(format!("{}{path}", srv.base_url))
+            .send()
+            .await
+            .unwrap();
+    }
+
     // What a minute's flush writes, written now.
     let traffic = &srv.state.traffic;
     let report = traffic
@@ -174,9 +190,59 @@ async fn requests_are_counted_by_day_repository_and_client() {
             .all(|r| !r["name"].as_str().unwrap().starts_with("no-such-")),
         "only repositories that exist: {overview}"
     );
+    let areas: Vec<(&str, u64)> = overview["areas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| (a["area"].as_str().unwrap(), a["requests"].as_u64().unwrap()))
+        .collect();
+    for (area, requests) in [
+        ("api-admin", 1),
+        ("sign-in", 2),
+        ("sign-in-docker", 1),
+        ("sign-in-password", 1),
+        ("ui", 1),
+        // The repository that does not exist.
+        ("unresolved", 1),
+    ] {
+        assert!(areas.contains(&(area, requests)), "{area}: {areas:?}");
+    }
+    assert_eq!(areas.len(), 6, "{areas:?}");
+    let paths = overview["paths"].as_array().unwrap();
+    for (path, status, requests) in [
+        ("/auth/login", 401, 1),
+        ("/auth/login-options", 200, 2),
+        ("/v2/", 401, 1),
+        ("/admin/repositories", 201, 1),
+    ] {
+        assert!(
+            paths
+                .iter()
+                .any(|p| p["path"] == path && p["status"] == status && p["requests"] == requests),
+            "{path} {status}: {paths:?}"
+        );
+    }
+    let gone = paths.iter().find(|p| p["area"] == "unresolved").unwrap();
+    let gone = gone["path"].as_str().unwrap();
+    assert!(
+        gone.starts_with("/repository/no-such-") && gone.ends_with("/*"),
+        "{gone}"
+    );
+    assert!(
+        paths
+            .iter()
+            .all(|p| !p["path"].as_str().unwrap().contains(&name)),
+        "a repository's own requests have no URL: {paths:?}"
+    );
+    assert_eq!(
+        overview["countries"][0]["country"], "internal",
+        "127.0.0.1, without a database"
+    );
     let top = &overview["clients"][0];
     assert_eq!(top["network"], "127.0.0.1");
-    assert_eq!(top["repositories"][0], name.as_str());
+    // Three requests to the repository, more to none.
+    assert_eq!(top["repositories"], json!(["", name]));
+    assert_eq!(top["areas"][0], "sign-in");
     assert_eq!(overview["recording"]["countries"], false, "no database yet");
 
     // One repository's requests, then the requests to none.
@@ -205,6 +271,26 @@ async fn requests_are_counted_by_day_repository_and_client() {
         .unwrap()
         .iter()
         .all(|r| r["name"] == ""));
+
+    // One area's requests.
+    let (_, login) = admin(
+        &srv,
+        "GET",
+        &format!("/admin/traffic?range=today&instance={instance}&area=sign-in-password"),
+        None,
+    )
+    .await;
+    assert_eq!(login["totals"]["requests"], 1, "{login}");
+    assert_eq!(login["clients"][0]["areas"], json!(["sign-in-password"]));
+
+    let (_, refused) = admin(
+        &srv,
+        "GET",
+        &format!("/admin/traffic?range=today&instance={instance}&path=/auth/login&status=401"),
+        None,
+    )
+    .await;
+    assert_eq!(refused["totals"]["requests"], 1, "{refused}");
 
     let (status, _) = admin(&srv, "GET", "/admin/traffic?range=2h", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);

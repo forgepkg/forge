@@ -15,6 +15,7 @@ use futures_util::{stream, StreamExt, TryStreamExt};
 use serde::Serialize;
 
 use crate::distinct::{self, Distinct};
+use crate::geo::{is_internal, INTERNAL, INTERNAL_ASN, INTERNAL_ORG};
 use crate::layout::{day_prefix, instance_parts, parse_day_key, CONCURRENCY};
 use crate::objects::{Listed, Objects};
 use crate::record::OTHER;
@@ -22,6 +23,14 @@ use crate::rows::{decode, DayRow};
 
 /// The lists' lengths: repositories, autonomous systems, clients.
 pub const TOP: usize = 20;
+/// The length of the list of URLs outside the repositories.
+pub const TOP_PATHS: usize = 50;
+/// The URLs a request sums at most: past it, the half with the fewest
+/// requests so far are dropped. Their requests stay in the totals and their
+/// area's.
+const MAX_PATHS: usize = 5_000;
+/// The repositories, and the areas, a client network is listed with.
+const CLIENT_TOP: usize = 5;
 /// The rows the cache of decoded files holds.
 const CACHE_ROWS: u64 = 500_000;
 /// The longest range, in days.
@@ -85,11 +94,21 @@ pub struct Filter {
     /// Only the requests to this repository; `""` for the requests that
     /// addressed none.
     pub repository: Option<String>,
+    /// Only the requests to no repository that asked for this
+    /// [`Area`](crate::Area); `""` for the ones counted before Forge told
+    /// the areas apart.
+    pub area: Option<String>,
+    /// Only the requests to no repository for this URL's path.
+    pub path: Option<String>,
+    /// Only the requests to no repository answered with this status.
+    pub status: Option<u16>,
     /// Only the requests of this client network.
     pub network: Option<String>,
-    /// Only the requests from this country (ISO code; `""` unknown).
+    /// Only the requests from this country (ISO code; [`INTERNAL`]; `""`
+    /// unknown).
     pub country: Option<String>,
-    /// Only the requests from this autonomous system (`0` unknown).
+    /// Only the requests from this autonomous system ([`INTERNAL_ASN`]; `0`
+    /// unknown).
     pub asn: Option<u32>,
 }
 
@@ -98,6 +117,12 @@ impl Filter {
         self.repository
             .as_ref()
             .is_none_or(|r| *r == row.repository)
+            && self
+                .area
+                .as_ref()
+                .is_none_or(|a| row.repository.is_empty() && *a == row.area)
+            && self.path.as_ref().is_none_or(|p| *p == row.path)
+            && self.status.is_none_or(|s| i64::from(s) == row.status)
             && self.network.as_ref().is_none_or(|n| *n == row.network)
             && self.country.as_ref().is_none_or(|c| *c == row.country)
             && self.asn.is_none_or(|a| i64::from(a) == row.asn)
@@ -161,12 +186,13 @@ impl Tally {
     }
 }
 
-/// A client network being summed: its share, its requests by repository,
-/// the days of the range it was seen on and the latest of them.
+/// A client network being summed: its share, its requests by repository
+/// and by area, the days of the range it was seen on and the latest of them.
 #[derive(Default)]
 struct ClientTally {
     client: ClientShare,
     repositories: HashMap<String, u64>,
+    areas: HashMap<String, u64>,
     /// A bit per day of the range.
     days: Vec<u64>,
     latest: Option<i64>,
@@ -185,10 +211,34 @@ pub struct RepositoryShare {
     pub share: Share,
 }
 
+/// The requests to no repository that asked for one area.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AreaShare {
+    /// The [`Area`](crate::Area)'s id; `""` for the requests counted before
+    /// Forge told the areas apart.
+    pub area: String,
+    #[serde(flatten)]
+    pub share: Share,
+}
+
+/// The requests to one URL outside the repositories that were answered with
+/// one status.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PathShare {
+    /// The path of the URL, without anything secret.
+    pub path: String,
+    pub status: u16,
+    /// The [`Area`](crate::Area) it is in.
+    pub area: String,
+    #[serde(flatten)]
+    pub share: Share,
+}
+
 /// A country's requests.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct CountryShare {
-    /// ISO 3166-1 alpha-2; `""` unknown.
+    /// ISO 3166-1 alpha-2; [`INTERNAL`] for the internal networks; `""`
+    /// unknown.
     pub country: String,
     #[serde(flatten)]
     pub share: Share,
@@ -197,7 +247,7 @@ pub struct CountryShare {
 /// An autonomous system's requests.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AsnShare {
-    /// `0` unknown.
+    /// [`INTERNAL_ASN`] for the internal networks; `0` unknown.
     pub asn: u32,
     pub org: String,
     #[serde(flatten)]
@@ -214,8 +264,12 @@ pub struct ClientShare {
     pub as_org: String,
     pub requests: u64,
     pub bytes: u64,
-    /// The repositories it made the most requests to, most first.
+    /// The repositories it made the most requests to, most first (`""`:
+    /// none).
     pub repositories: Vec<String>,
+    /// What its requests to no repository asked for, most first
+    /// ([`AreaShare::area`]).
+    pub areas: Vec<String>,
     /// The days it made requests on.
     pub days: u64,
     pub first_day: Option<NaiveDate>,
@@ -233,8 +287,16 @@ pub struct Overview {
     pub instances: Vec<InstanceView>,
     pub totals: Totals,
     pub days: Vec<DayPoint>,
-    /// The [`TOP`] repositories with the most requests.
+    /// The [`TOP`] repositories with the most requests, the requests to
+    /// none (`""`) as one of them.
     pub repositories: Vec<RepositoryShare>,
+    /// Every area the requests to no repository asked for, most requests
+    /// first.
+    pub areas: Vec<AreaShare>,
+    /// The [`TOP_PATHS`] URLs outside the repositories, each by the status
+    /// it was answered with, with the most requests. The requests an
+    /// instance did not tell apart by URL are in [`Self::areas`] alone.
+    pub paths: Vec<PathShare>,
     /// Every country, most requests first.
     pub countries: Vec<CountryShare>,
     /// The [`TOP`] autonomous systems with the most requests.
@@ -250,6 +312,14 @@ pub struct Overview {
     /// 1 %), and a network with few requests a day over many days can be
     /// missing from [`Self::clients`].
     pub estimated: bool,
+}
+
+/// A URL being summed: the area it is in, and its requests by status.
+#[derive(Default)]
+struct PathTally {
+    area: String,
+    requests: u64,
+    statuses: BTreeMap<i64, Tally>,
 }
 
 fn naive(day: i64) -> NaiveDate {
@@ -278,6 +348,8 @@ struct Sum<'f> {
     /// included).
     networked: Share,
     repositories: HashMap<String, Tally>,
+    areas: HashMap<String, Tally>,
+    paths: HashMap<String, PathTally>,
     countries: HashMap<String, Tally>,
     asns: HashMap<i64, (Tally, String)>,
     clients: HashMap<String, ClientTally>,
@@ -305,6 +377,8 @@ impl<'f> Sum<'f> {
             all: Tally::default(),
             networked: Share::default(),
             repositories: HashMap::new(),
+            areas: HashMap::new(),
+            paths: HashMap::new(),
             countries: HashMap::new(),
             asns: HashMap::new(),
             clients: HashMap::new(),
@@ -359,6 +433,12 @@ impl<'f> Sum<'f> {
             self.open.entry(row.day).or_default().insert(h);
         }
         tally(&mut self.repositories, &row.repository).add(row, client);
+        if row.repository.is_empty() {
+            tally(&mut self.areas, &row.area).add(row, client);
+            if !row.path.is_empty() && row.path != OTHER {
+                self.add_path(row, client);
+            }
+        }
         tally(&mut self.countries, &row.country).add(row, client);
         let asn = self.asns.entry(row.asn).or_default();
         asn.0.add(row, client);
@@ -385,11 +465,9 @@ impl<'f> Sum<'f> {
         }
         client.requests += requests;
         client.bytes += bytes;
-        match tally.repositories.get_mut(&row.repository) {
-            Some(n) => *n += requests,
-            None => {
-                tally.repositories.insert(row.repository.clone(), requests);
-            }
+        count(&mut tally.repositories, &row.repository, requests);
+        if row.repository.is_empty() {
+            count(&mut tally.areas, &row.area, requests);
         }
         tally.days[index / 64] |= 1 << (index % 64);
         if tally.latest.is_none_or(|latest| row.day >= latest) {
@@ -400,6 +478,30 @@ impl<'f> Sum<'f> {
                 client.as_org.clone_from(&row.as_org);
             }
         }
+    }
+
+    /// Count `row` under its URL.
+    fn add_path(&mut self, row: &DayRow, client: Option<u64>) {
+        if !self.paths.contains_key(&row.path) {
+            if self.paths.len() >= MAX_PATHS {
+                let mut held: Vec<(String, PathTally)> = self.paths.drain().collect();
+                held.select_nth_unstable_by(MAX_PATHS / 2, |a, b| {
+                    b.1.requests.cmp(&a.1.requests).then(a.0.cmp(&b.0))
+                });
+                held.truncate(MAX_PATHS / 2);
+                self.paths.extend(held);
+            }
+            self.paths.insert(row.path.clone(), PathTally::default());
+        }
+        let path = self.paths.get_mut(&row.path).expect("just inserted");
+        if path.area != row.area {
+            path.area.clone_from(&row.area);
+        }
+        path.requests += u64::try_from(row.requests).unwrap_or(0);
+        path.statuses
+            .entry(row.status)
+            .or_default()
+            .add(row, client);
     }
 
     /// Keep the half of the client networks with the most requests so far.
@@ -438,6 +540,32 @@ impl<'f> Sum<'f> {
             .collect();
         repositories.sort_by(|a, b| by_requests(&a.share, &b.share).then(a.name.cmp(&b.name)));
         repositories.truncate(TOP);
+        let mut areas: Vec<AreaShare> = self
+            .areas
+            .into_iter()
+            .map(|(area, t)| AreaShare {
+                area,
+                share: share(t),
+            })
+            .collect();
+        areas.sort_by(|a, b| by_requests(&a.share, &b.share).then(a.area.cmp(&b.area)));
+        let mut paths: Vec<PathShare> = Vec::new();
+        for (path, tally) in self.paths {
+            for (status, t) in tally.statuses {
+                paths.push(PathShare {
+                    path: path.clone(),
+                    status: u16::try_from(status).unwrap_or(0),
+                    area: tally.area.clone(),
+                    share: share(t),
+                });
+            }
+        }
+        paths.sort_by(|a, b| {
+            by_requests(&a.share, &b.share)
+                .then_with(|| a.path.cmp(&b.path))
+                .then(a.status.cmp(&b.status))
+        });
+        paths.truncate(TOP_PATHS);
         let mut countries: Vec<CountryShare> = self
             .countries
             .into_iter()
@@ -447,7 +575,10 @@ impl<'f> Sum<'f> {
             })
             .collect();
         countries.sort_by(|a, b| by_requests(&a.share, &b.share).then(a.country.cmp(&b.country)));
-        let known_countries = countries.iter().filter(|c| !c.country.is_empty()).count();
+        let known_countries = countries
+            .iter()
+            .filter(|c| !c.country.is_empty() && c.country != INTERNAL)
+            .count();
         let mut asns: Vec<AsnShare> = self
             .asns
             .into_iter()
@@ -458,7 +589,10 @@ impl<'f> Sum<'f> {
             })
             .collect();
         asns.sort_by(|a, b| by_requests(&a.share, &b.share).then(a.asn.cmp(&b.asn)));
-        let known_asns = asns.iter().filter(|a| a.asn != 0).count();
+        let known_asns = asns
+            .iter()
+            .filter(|a| a.asn != 0 && a.asn != INTERNAL_ASN)
+            .count();
         asns.truncate(TOP);
         let total = share(self.all);
 
@@ -469,13 +603,13 @@ impl<'f> Sum<'f> {
             .map(|tally| {
                 let ClientTally {
                     mut client,
-                    repositories: repos,
+                    repositories,
+                    areas,
                     days: seen,
                     ..
                 } = tally;
-                let mut repos: Vec<(String, u64)> = repos.into_iter().collect();
-                repos.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-                client.repositories = repos.into_iter().take(5).map(|(r, _)| r).collect();
+                client.repositories = most_used(repositories);
+                client.areas = most_used(areas);
                 let bits = || {
                     seen.iter().enumerate().flat_map(|(w, word)| {
                         (0..64)
@@ -515,6 +649,8 @@ impl<'f> Sum<'f> {
             },
             days: self.days,
             repositories,
+            areas,
+            paths,
             countries,
             asns,
             clients,
@@ -522,6 +658,27 @@ impl<'f> Sum<'f> {
             estimated,
         }
     }
+}
+
+/// Add `requests` to `key`'s in `counts`.
+fn count(counts: &mut HashMap<String, u64>, key: &str, requests: u64) {
+    match counts.get_mut(key) {
+        Some(n) => *n += requests,
+        None => {
+            counts.insert(key.to_string(), requests);
+        }
+    }
+}
+
+/// The [`CLIENT_TOP`] names in `counts` with the most requests, most first.
+fn most_used(counts: HashMap<String, u64>) -> Vec<String> {
+    let mut counts: Vec<(String, u64)> = counts.into_iter().collect();
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    counts
+        .into_iter()
+        .take(CLIENT_TOP)
+        .map(|(name, _)| name)
+        .collect()
 }
 
 /// The tally of `key` in `tallies`, made if it is new.
@@ -557,6 +714,26 @@ async fn files(
         .collect())
 }
 
+/// Name the internal networks among `rows`: files written before Forge 2.3
+/// have them as unknown.
+fn name_internal(rows: &mut [DayRow]) {
+    for row in rows {
+        if !row.country.is_empty() && row.asn != 0 {
+            continue;
+        }
+        if !row.address.parse().is_ok_and(is_internal) {
+            continue;
+        }
+        if row.country.is_empty() {
+            row.country = INTERNAL.to_string();
+        }
+        if row.asn == 0 {
+            row.asn = i64::from(INTERNAL_ASN);
+            row.as_org = INTERNAL_ORG.to_string();
+        }
+    }
+}
+
 /// The rows of the day file `listed`, from the cache when it holds this
 /// version.
 async fn read(
@@ -572,7 +749,9 @@ async fn read(
         // Deleted since the listing (pruned).
         return Ok(Arc::new(Vec::new()));
     };
-    let rows = Arc::new(decode::<DayRow>(body)?);
+    let mut rows = decode(body)?;
+    name_internal(&mut rows);
+    let rows = Arc::new(rows);
     if listed.etag.is_some() {
         cache.0.insert(cache_key, rows.clone()).await;
     }
@@ -621,6 +800,7 @@ pub async fn overview(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::area::{Area, Outside};
     use crate::geo::{Geo, GeoKind};
     use crate::layout::day_key;
     use crate::layout::Flusher;
@@ -645,6 +825,11 @@ mod tests {
         Event {
             at: t(at),
             bytes: 1_000,
+            outside: Outside {
+                area: Area::Ui,
+                path: "/".into(),
+                status: 200,
+            },
             noted: Noted {
                 client: client.parse().ok(),
                 network: Some(client.into()),
@@ -825,11 +1010,181 @@ mod tests {
         assert_eq!((client.totals.requests, client.totals.clients), (4, 1));
     }
 
+    #[tokio::test]
+    async fn requests_to_no_repository_are_split_by_area() {
+        let requests = |network: &str, repository: &str, area: &str, requests: i64| DayRow {
+            area: area.into(),
+            ..row(0, network, repository, 64_500, requests)
+        };
+        let rows = vec![
+            requests("192.0.2.1", "npm", "", 50),
+            requests("192.0.2.1", "", "ui", 7),
+            requests("192.0.2.1", "", "sign-in-password", 9),
+            requests("192.0.2.2", "", "ui", 4),
+            // A file written before the areas.
+            requests("192.0.2.2", "", "", 3),
+        ];
+        let objects = MemoryObjects::default();
+        objects
+            .put(&day_key(FROM, "a"), encode(&rows).unwrap())
+            .await
+            .unwrap();
+        let day = naive(FROM);
+        let cache = FileCache::new();
+        let only = |area: Option<&str>| {
+            let filter = Filter {
+                area: area.map(str::to_string),
+                ..Filter::default()
+            };
+            let (objects, cache) = (&objects, &cache);
+            async move { overview(objects, cache, day, day, &filter).await.unwrap() }
+        };
+
+        let all = only(None).await;
+        let areas: Vec<_> = all
+            .areas
+            .iter()
+            .map(|a| (a.area.as_str(), a.share.requests, a.share.clients))
+            .collect();
+        assert_eq!(
+            areas,
+            vec![("ui", 11, 2), ("sign-in-password", 9, 1), ("", 3, 1)]
+        );
+        assert_eq!(all.repositories[1].name, "");
+        assert_eq!(all.repositories[1].share.requests, 23, "all of them");
+        assert_eq!(all.clients[0].repositories, vec!["npm", ""]);
+        assert_eq!(all.clients[0].areas, vec!["sign-in-password", "ui"]);
+
+        let ui = only(Some("ui")).await;
+        assert_eq!((ui.totals.requests, ui.areas.len()), (11, 1));
+        let unsplit = only(Some("")).await;
+        assert_eq!(unsplit.totals.requests, 3, "no repository's requests");
+    }
+
+    #[tokio::test]
+    async fn urls_outside_the_repositories_are_listed_by_status() {
+        let asked = |network: &str, area: &str, path: &str, status: i64, requests: i64| DayRow {
+            area: area.into(),
+            path: path.into(),
+            status,
+            ..row(0, network, "", 64_500, requests)
+        };
+        let mut rows = vec![
+            row(0, "192.0.2.1", "npm", 64_500, 90),
+            asked("192.0.2.1", "sign-in-password", "/auth/login", 200, 4),
+            asked("192.0.2.1", "sign-in-password", "/auth/login", 401, 6),
+            asked("192.0.2.2", "sign-in-password", "/auth/login", 401, 1),
+            asked("192.0.2.2", "ui", "/", 200, 5),
+            asked("192.0.2.2", "ui", OTHER, 200, 50),
+            // A file written before the areas.
+            row(0, "192.0.2.2", "", 64_500, 60),
+        ];
+        // More URLs than are summed, each asked for once.
+        rows.extend((0..MAX_PATHS * 2).map(|n| asked("192.0.2.3", "ui", &format!("/{n}"), 200, 1)));
+        let objects = MemoryObjects::default();
+        objects
+            .put(&day_key(FROM, "a"), encode(&rows).unwrap())
+            .await
+            .unwrap();
+        let day = naive(FROM);
+        let cache = FileCache::new();
+        let only = |filter: Filter| {
+            let (objects, cache) = (&objects, &cache);
+            async move { overview(objects, cache, day, day, &filter).await.unwrap() }
+        };
+
+        let all = only(Filter::default()).await;
+        let top: Vec<_> = all.paths[..3]
+            .iter()
+            .map(|p| {
+                (
+                    p.path.as_str(),
+                    p.status,
+                    p.area.as_str(),
+                    p.share.requests,
+                    p.share.clients,
+                )
+            })
+            .collect();
+        assert_eq!(
+            top,
+            vec![
+                ("/auth/login", 401, "sign-in-password", 7, 2),
+                ("/", 200, "ui", 5, 1),
+                ("/auth/login", 200, "sign-in-password", 4, 1),
+            ]
+        );
+        assert_eq!(all.paths.len(), TOP_PATHS);
+        assert!(all.paths.iter().all(|p| p.path != OTHER));
+        let ui = all.areas.iter().find(|a| a.area == "ui").unwrap();
+        assert_eq!(
+            ui.share.requests,
+            55 + 2 * MAX_PATHS as u64,
+            "the requests of the URLs left out stay in the area"
+        );
+
+        let refused = only(Filter {
+            status: Some(401),
+            ..Filter::default()
+        })
+        .await;
+        assert_eq!((refused.totals.requests, refused.paths.len()), (7, 1));
+        let login = only(Filter {
+            path: Some("/auth/login".into()),
+            ..Filter::default()
+        })
+        .await;
+        assert_eq!((login.totals.requests, login.paths.len()), (11, 2));
+    }
+
+    #[tokio::test]
+    async fn internal_networks_of_older_files_are_named() {
+        let unknown = |network: &str, address: &str| DayRow {
+            address: address.into(),
+            country: String::new(),
+            as_org: String::new(),
+            ..row(0, network, "npm", 0, 2)
+        };
+        let rows = vec![
+            unknown("10.10.0.7", "10.10.0.7"),
+            unknown("fd00:1::/64", "fd00:1::"),
+            unknown("203.0.113.5", "203.0.113.5"),
+            row(0, "192.0.2.1", "npm", 64_500, 1),
+        ];
+        let objects = MemoryObjects::default();
+        objects
+            .put(&day_key(FROM, "a"), encode(&rows).unwrap())
+            .await
+            .unwrap();
+        let day = naive(FROM);
+        let got = overview(&objects, &FileCache::new(), day, day, &Filter::default())
+            .await
+            .unwrap();
+        let countries: Vec<_> = got
+            .countries
+            .iter()
+            .map(|c| (c.country.as_str(), c.share.requests))
+            .collect();
+        assert_eq!(countries, vec![(INTERNAL, 4), ("", 2), ("DE", 1)]);
+        assert_eq!(
+            (got.asns[0].asn, got.asns[0].org.as_str()),
+            (INTERNAL_ASN, INTERNAL_ORG)
+        );
+        assert_eq!(
+            (got.totals.countries, got.totals.asns),
+            (1, 1),
+            "an internal network is no country"
+        );
+    }
+
     /// A row of `day` (index of the range from `FROM`).
     fn row(day: i64, network: &str, repository: &str, asn: i64, requests: i64) -> DayRow {
         DayRow {
             day: FROM + day * DAY,
             repository: repository.into(),
+            area: String::new(),
+            path: String::new(),
+            status: 0,
             network: network.into(),
             address: network.into(),
             country: ["DE", "US", "", "FR"][usize::try_from(asn % 4).unwrap()].into(),
