@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        DELETE FROM proxy_cached_version\n        WHERE repository_id = $1 AND ($2::text IS NULL OR name = $2) AND version = '*'\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "14ca23f10087640c3c3aebf86d85c3121927fd4e700ea1d6b225042806967d2e"
+}

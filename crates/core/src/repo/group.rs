@@ -1314,7 +1314,7 @@ impl GroupRepo {
         owned_in: &HashMap<String, HashSet<i64>>,
     ) -> MergedSearch {
         let no_owner = HashSet::new();
-        let mut serving: HashMap<String, HashSet<i64>> = HashMap::new();
+        let mut serving: HashMap<String, Vec<i64>> = HashMap::new();
         // Per id: the `(rank, member, position)` of its winning hit.
         let mut winners: HashMap<String, (usize, usize, usize)> = HashMap::new();
         // Per member and position: the id of a hit the member serves.
@@ -1333,7 +1333,7 @@ impl GroupRepo {
                             lower_id: &lower,
                             owned_in: owned_in.get(&lower).unwrap_or(&no_owner),
                         };
-                        graph.serving_leaves(id, &guards).into_iter().collect()
+                        graph.serving_leaves(id, &guards)
                     });
                     if !leaves.contains(&leaf_id) {
                         return None;

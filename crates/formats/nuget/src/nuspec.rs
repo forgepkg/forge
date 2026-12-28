@@ -111,8 +111,11 @@ pub fn validate_package_id(id: &str) -> Result<(), FormatError> {
 /// only multi-character result is `İ` (U+0130), whose simple mapping is a
 /// plain `i`.
 pub fn lower_id(id: &str) -> String {
-    id.trim()
-        .chars()
+    let id = id.trim();
+    if id.is_ascii() {
+        return id.to_ascii_lowercase();
+    }
+    id.chars()
         .map(|c| {
             if c == '\u{130}' {
                 return 'i';

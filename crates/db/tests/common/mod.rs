@@ -104,3 +104,29 @@ pub async fn pool() -> PgPool {
 pub fn unique() -> u64 {
     COUNTER.fetch_add(1, Ordering::Relaxed)
 }
+
+/// Wait until the session `pid` is blocked on a lock. Panics after 10 s.
+pub async fn wait_for_lock_wait(pool: &sqlx::PgPool, pid: i32) {
+    for _ in 0..500 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+             WHERE pid = $1 AND wait_event_type = 'Lock')",
+        )
+        .bind(pid)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("session {pid} never waited for a lock");
+}
+
+pub async fn backend_pid(conn: &mut sqlx::PgConnection) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(conn)
+        .await
+        .unwrap()
+}

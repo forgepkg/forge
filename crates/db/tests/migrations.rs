@@ -30,6 +30,7 @@ const EXPECTED_TABLES: &[&str] = &[
     "component",
     "asset",
     "proxy_cached_version",
+    "proxy_cached_package",
     "proxy_upstream_index",
     "proxy_document",
     "app_user",
@@ -1049,6 +1050,71 @@ async fn versions_unlisted_before_the_upgrade_count_from_their_last_change() {
     let (now_unlisted, _) = row(listed).await;
     let age = chrono::Utc::now() - now_unlisted.expect("unlisting records the time");
     assert!(age < chrono::Duration::minutes(5), "{age}");
+}
+
+/// A cache filled before `proxy_cached_package` (0022) has its packages' rows
+/// after the upgrade, as the triggers write them from then on.
+#[tokio::test]
+async fn packages_cached_before_the_upgrade_are_listed() {
+    let (server, _container) = server().await;
+    let url = fresh_database(&server, "cached_package").await;
+    let pool = forge_db::connect(&url).await.expect("connect");
+    sqlx::migrate!("../../migrations")
+        .run_to(21, &pool)
+        .await
+        .expect("migrate to 0021");
+    let insert = "INSERT INTO proxy_cached_version (repository_id, name, version, \
+             first_seen_at, listed, confirmed, upstream_missing, not_found, not_found_at) \
+         SELECT r.id, v.name, v.version, now() - make_interval(days => v.age), \
+             v.listed, v.confirmed, v.missing, v.marked, CASE WHEN v.marked THEN now() END \
+         FROM repository r, (VALUES \
+             ('all', '1.0.0', 3, true, true, false, false), \
+             ('all', '0.9.0', 9, true, true, false, false), \
+             ('all', '2.0.0-beta', 2, true, true, false, false), \
+             ('all', '2.0.0-beta.1', 1, true, true, false, false), \
+             ('marked', '1.0.0', 3, true, true, false, true), \
+             ('marked', '2.0.0', 2, true, true, false, false), \
+             ('unlisted', '1.0.0', 3, false, true, false, false), \
+             ('unconfirmed', '1.0.0', 3, true, false, false, false), \
+             ('missing', '1.0.0', 3, true, true, true, false), \
+             ('marker', '*', 3, true, true, false, true) \
+         ) AS v(name, version, age, listed, confirmed, missing, marked) \
+         WHERE r.name = $1";
+    let fill = |name: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let mut new = NewRepository::proxy(name);
+            new.remote_url = Some("https://upstream.invalid/v3/index.json".into());
+            repository_dao::insert_repository(&pool, new).await.unwrap();
+            sqlx::query(insert).bind(name).execute(&pool).await.unwrap();
+        }
+    };
+    let rows = |name: &'static str| {
+        let pool = pool.clone();
+        async move {
+            // The ages in days.
+            sqlx::query_as::<_, (String, Option<i32>, Option<i32>, Option<i32>, bool)>(
+                "SELECT p.name, extract(day FROM now() - stable_since)::int, \
+                     extract(day FROM now() - prerelease_since)::int, \
+                     extract(day FROM now() - semver2_since)::int, marked \
+                 FROM proxy_cached_package p JOIN repository r ON r.id = p.repository_id \
+                 WHERE r.name = $1 ORDER BY p.name",
+            )
+            .bind(name)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    fill("before").await;
+    forge_db::migrate(&pool).await.expect("migrate the rest");
+    let expected = [
+        ("all".to_string(), Some(9), Some(2), Some(1), false),
+        ("marked".to_string(), Some(2), None, None, true),
+    ];
+    assert_eq!(rows("before").await, expected);
+    fill("after").await;
+    assert_eq!(rows("after").await, expected);
 }
 
 /// The built-in `reader` role (0013): every user that was a reader (neither

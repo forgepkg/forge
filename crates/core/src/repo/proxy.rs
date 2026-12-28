@@ -3219,32 +3219,64 @@ impl ProxyRepo {
     ) -> Result<Vec<String>, RepoError> {
         let query = SearchQuery::parse(&params.q);
         let q = query.prefilter().unwrap_or("").to_string();
+        // `proxy_cached_package` has a row per package, with the first
+        // sightings of its enumerated versions by kind: a package is not
+        // looked for in every version of the repository (#839). Only a
+        // package with a version under a not-found marker has its versions
+        // read, those whose marker lapsed.
+        //
         // SemVer 2.0.0 for legacy clients: a `.` after a `-`. `version` is the
         // normalized form, which never holds build metadata, so a version whose
         // only SemVer 2.0.0 feature is `+metadata` is shown as its normalized
         // form, which those clients read (hosted filters `version_original`).
         //
-        // A package's delay is its own (an override may apply), so SQL keeps
-        // the versions past the shortest delay any package has, or released
-        // early, and returns each id's earliest one: the id has a listable
-        // version when that one is past the id's own delay, or one of them
-        // was released.
+        // A package's delay is its own (an override may apply), so SQL
+        // returns each id's earliest version when it is past the shortest
+        // delay any package has: the id has a listable version when that one
+        // is past the id's own delay, or when one of them was released early.
         let rows = sqlx::query!(
             r#"
-            SELECT v.name AS "name!",
-                   MIN(v.first_seen_at) AS "earliest!",
-                   bool_or(r.version IS NOT NULL) AS "released!"
-            FROM proxy_cached_version v
-            LEFT JOIN package_delay_release r
-              ON r.repository_id = v.repository_id AND r.name = v.name AND r.version = v.version
-            WHERE v.repository_id = $1 AND v.version <> '*' AND v.confirmed
-              AND NOT v.upstream_missing
-              AND v.listed AND ($2 = '' OR strpos(v.name, $2) > 0)
-              AND (v.first_seen_at <= $3 OR r.version IS NOT NULL)
-              AND NOT (v.not_found AND v.not_found_at IS NOT NULL AND v.not_found_at > $4)
-              AND ($5 OR strpos(v.version, '-') = 0)
-              AND ($6 OR v.version !~ '-.*[.]')
-            GROUP BY v.name
+            SELECT p.name AS "name!",
+                   e.earliest,
+                   (r.name IS NOT NULL) AS "released!"
+            FROM proxy_cached_package p
+            LEFT JOIN (
+                SELECT v.name, min(v.first_seen_at) AS since
+                FROM proxy_cached_package m
+                JOIN proxy_cached_version v
+                  ON v.repository_id = m.repository_id AND v.name = m.name COLLATE "default"
+                WHERE m.repository_id = $1 AND m.marked
+                  AND v.version <> '*' AND v.confirmed AND v.listed
+                  AND NOT v.upstream_missing
+                  AND v.not_found AND v.not_found_at <= $4
+                  AND ($5 OR strpos(v.version, '-') = 0)
+                  AND ($6 OR v.version !~ '-.*[.]')
+                GROUP BY v.name
+            ) lapsed ON lapsed.name = p.name COLLATE "default"
+            CROSS JOIN LATERAL (
+                SELECT LEAST(
+                    p.stable_since,
+                    CASE WHEN $5 THEN p.prerelease_since END,
+                    CASE WHEN $5 AND $6 THEN p.semver2_since END,
+                    lapsed.since
+                ) AS earliest
+            ) e
+            LEFT JOIN (
+                SELECT DISTINCT v.name
+                FROM package_delay_release d
+                JOIN proxy_cached_version v
+                  ON v.repository_id = d.repository_id AND v.name = d.name
+                 AND v.version = d.version
+                WHERE d.repository_id = $1
+                  AND v.version <> '*' AND v.confirmed AND v.listed
+                  AND NOT v.upstream_missing
+                  AND NOT (v.not_found AND v.not_found_at IS NOT NULL AND v.not_found_at > $4)
+                  AND ($5 OR strpos(v.version, '-') = 0)
+                  AND ($6 OR v.version !~ '-.*[.]')
+            ) r ON r.name = p.name COLLATE "default"
+            WHERE p.repository_id = $1
+              AND ($2 = '' OR strpos(p.name, $2) > 0)
+              AND (e.earliest <= $3 OR r.name IS NOT NULL)
             "#,
             repo_row.id,
             q,
@@ -3257,7 +3289,12 @@ impl ProxyRepo {
         .await?;
         let mut names: Vec<String> = rows
             .into_iter()
-            .filter(|row| row.released || bounds.cleared(&row.name, row.earliest))
+            .filter(|row| {
+                row.released
+                    || row
+                        .earliest
+                        .is_some_and(|earliest| bounds.cleared(&row.name, earliest))
+            })
             .map(|row| row.name)
             .filter(|name| filter.allows(name) && query.matches(name))
             .collect();

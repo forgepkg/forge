@@ -7,7 +7,7 @@ mod common;
 use forge_db::oci_dao;
 use forge_db::repository_dao::{self, NewRepository};
 
-use common::{pool, unique};
+use common::{backend_pid, pool, unique, wait_for_lock_wait};
 
 /// Index entries and table rows of `oci_manifest` this transaction read.
 async fn rows_read(conn: &mut sqlx::PgConnection) -> i64 {
@@ -24,7 +24,7 @@ async fn rows_read(conn: &mut sqlx::PgConnection) -> i64 {
     .unwrap()
 }
 
-/// Reading a repository's images batch by batch with `list_images_after`
+/// Reading a repository's images batch by batch with `image_names_after`
 /// reads each manifest a bounded number of times, however many batches came
 /// before: an `OFFSET` page reads every image before it again, so reading
 /// them all costs the square of their number.
@@ -72,15 +72,15 @@ async fn reading_every_image_by_name_reads_each_manifest_a_few_times() {
     let mut listed = Vec::new();
     let mut after = String::new();
     loop {
-        let batch = oci_dao::list_images_after(&mut *tx, repo, "app", &after, 1000)
+        let batch = oci_dao::image_names_after(&mut *tx, repo, "app", &after, 1000)
             .await
             .unwrap();
         let full = batch.len() == 1000;
         let Some(last) = batch.last() else {
             break;
         };
-        after = last.image.clone();
-        listed.extend(batch.into_iter().map(|image| image.image));
+        after = last.clone();
+        listed.extend(batch);
         if !full {
             break;
         }
@@ -93,35 +93,9 @@ async fn reading_every_image_by_name_reads_each_manifest_a_few_times() {
     );
     assert_eq!(listed[0], "team/app-00000");
     assert!(
-        read < 3 * IMAGES,
+        read < 2 * IMAGES,
         "listing {IMAGES} images read {read} manifest rows"
     );
-}
-
-/// Wait until the session `pid` is blocked on a lock. Panics after 10 s.
-async fn wait_for_lock_wait(pool: &sqlx::PgPool, pid: i32) {
-    for _ in 0..500 {
-        let waiting: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-             WHERE pid = $1 AND wait_event_type = 'Lock')",
-        )
-        .bind(pid)
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        if waiting {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    panic!("session {pid} never waited for a lock");
-}
-
-async fn backend_pid(conn: &mut sqlx::PgConnection) -> i32 {
-    sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(conn)
-        .await
-        .unwrap()
 }
 
 /// Image retention (and an administrator's manifest delete) locks an image's

@@ -38,6 +38,9 @@ impl<T: std::io::Read + std::io::Seek + Send> ReadSeek for T {}
 /// `char::to_lowercase` is already context-free; its only multi-character
 /// result is `İ` (U+0130), whose simple mapping is a plain `i`.
 pub fn lower_invariant(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
     s.chars()
         .map(|c| {
             if c == '\u{130}' {

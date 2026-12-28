@@ -1425,50 +1425,72 @@ pub async fn list_images(
 
 /// The next `limit` images of a repository whose name contains `query` (all
 /// when empty), by name, after the image `after` (from the first when
-/// empty): a keyset scan over the `(repository_id, image, digest)` index,
-/// then each image's counts from its own manifests (a lookup per image, so
-/// that no plan reads the repository's other manifests). Reading a
-/// repository's images batch by batch costs each batch alone, not the
-/// batches before it as `OFFSET` does.
-pub async fn list_images_after<'e, E>(
+/// empty): a keyset scan over the `(repository_id, image, digest)` index
+/// alone. Reading a repository's images batch by batch costs each batch
+/// alone, not the batches before it as `OFFSET` does. The names are what a
+/// listing filters, counts and pages; [`image_summaries`] reads the rest of
+/// its page.
+pub async fn image_names_after<'e, E>(
     executor: E,
     repository_id: i64,
     query: &str,
     after: &str,
     limit: i64,
-) -> sqlx::Result<Vec<ImageSummary>>
+) -> sqlx::Result<Vec<String>>
 where
     E: sqlx::PgExecutor<'e>,
 {
     let query = query.to_ascii_lowercase();
+    sqlx::query_scalar!(
+        r#"
+        SELECT DISTINCT image AS "image!" FROM oci_manifest
+        WHERE repository_id = $1 AND image > $3 AND strpos(image, $2) > 0
+        ORDER BY image
+        LIMIT $4
+        "#,
+        repository_id,
+        query,
+        after,
+        limit,
+    )
+    .fetch_all(executor)
+    .await
+}
+
+/// The counts of `images`, each in the repository at its position in
+/// `repository_ids`, in that order: a lookup per image, so that no plan
+/// reads the repositories' other manifests. An image its repository holds no
+/// more is left out.
+pub async fn image_summaries<'e, E>(
+    executor: E,
+    repository_ids: &[i64],
+    images: &[String],
+) -> sqlx::Result<Vec<ImageSummary>>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     sqlx::query_as!(
         ImageSummary,
         r#"
-        WITH names AS (
-            SELECT DISTINCT image FROM oci_manifest
-            WHERE repository_id = $1 AND image > $3 AND strpos(image, $2) > 0
-            ORDER BY image
-            LIMIT $4
-        )
         SELECT n.image AS "image!",
                s.tag_count AS "tag_count!",
                s.manifest_count AS "manifest_count!",
                s.last_pushed_at AS "last_pushed_at!"
-        FROM names n
+        FROM unnest($1::bigint[], $2::text[])
+             WITH ORDINALITY AS n(repository_id, image, position)
         CROSS JOIN LATERAL (
             SELECT count(DISTINCT t.tag) AS tag_count,
                    count(DISTINCT m.id) AS manifest_count,
                    max(m.created_at) AS last_pushed_at
             FROM oci_manifest m
             LEFT JOIN oci_tag t ON t.manifest_id = m.id
-            WHERE m.repository_id = $1 AND m.image = n.image
+            WHERE m.repository_id = n.repository_id AND m.image = n.image
         ) s
-        ORDER BY n.image
+        WHERE s.manifest_count > 0
+        ORDER BY n.position
         "#,
-        repository_id,
-        query,
-        after,
-        limit,
+        repository_ids,
+        images,
     )
     .fetch_all(executor)
     .await

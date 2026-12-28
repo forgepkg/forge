@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) FROM (\n             SELECT 1 FROM proxy_cached_version\n             WHERE repository_id = $1 AND version <> '*' ORDER BY id FOR UPDATE\n         ) locked",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "f05c602ce451c91b4875f8ddb378ee1c640b620990b3b60409a6545c8fc0dd04"
+}

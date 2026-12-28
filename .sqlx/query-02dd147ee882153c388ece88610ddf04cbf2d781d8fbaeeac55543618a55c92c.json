@@ -1,0 +1,45 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT n.image AS \"image!\",\n               s.tag_count AS \"tag_count!\",\n               s.manifest_count AS \"manifest_count!\",\n               s.last_pushed_at AS \"last_pushed_at!\"\n        FROM unnest($1::bigint[], $2::text[])\n             WITH ORDINALITY AS n(repository_id, image, position)\n        CROSS JOIN LATERAL (\n            SELECT count(DISTINCT t.tag) AS tag_count,\n                   count(DISTINCT m.id) AS manifest_count,\n                   max(m.created_at) AS last_pushed_at\n            FROM oci_manifest m\n            LEFT JOIN oci_tag t ON t.manifest_id = m.id\n            WHERE m.repository_id = n.repository_id AND m.image = n.image\n        ) s\n        WHERE s.manifest_count > 0\n        ORDER BY n.position\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "image!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "tag_count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "manifest_count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "last_pushed_at!",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8Array",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "02dd147ee882153c388ece88610ddf04cbf2d781d8fbaeeac55543618a55c92c"
+}
