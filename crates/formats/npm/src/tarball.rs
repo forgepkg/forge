@@ -46,7 +46,10 @@ pub struct Tarball {
     pub name: String,
     /// Its `version`, as written.
     pub version: String,
-    /// Files in the archive (`dist.fileCount`).
+    /// What the public registry counts as `dist.fileCount`: the files and the
+    /// directory entries of the archive. Links, devices and FIFOs are not
+    /// counted: no published tarball was found that shows what it does with
+    /// them (#913).
     pub file_count: u64,
     /// The unpacked size npm reports (`dist.unpackedSize`): the sizes of the
     /// entries node-tar hands npm, which are the files, and a link or a
@@ -583,6 +586,7 @@ pub fn read(tgz: impl Read, max_unpacked: u64) -> Result<Tarball, String> {
             if size != 0 {
                 return Err("the tarball holds a directory entry with a body".into());
             }
+            file_count += 1;
             continue;
         }
         // npm adds up the size of every entry node-tar hands it
@@ -813,10 +817,10 @@ mod tests {
 
     #[test]
     fn directories_are_read_as_npm_reads_them() {
-        // A directory is neither read nor counted: of type `5`, or of type
-        // `0` (or NUL) whose path ends in `/`, the path its name field, a
-        // GNU long name or a PAX header gives. `package/package.json/` is
-        // then no manifest.
+        // A directory is counted, as the public registry counts it (#913),
+        // but not read: of type `5`, or of type `0` (or NUL) whose path ends
+        // in `/`, the path its name field, a GNU long name or a PAX header
+        // gives. `package/package.json/` is then no manifest.
         let pax_dir = pax_record("path", "package/package.json/");
         let dirs: [&[(&str, u8, &[u8])]; 5] = [
             &[("package/package.json", b'5', b"")],
@@ -839,7 +843,7 @@ mod tests {
             }
             let t = read(&finish(tar)[..], DEFAULT_MAX_UNPACKED_BYTES)
                 .unwrap_or_else(|e| panic!("{entries:?}: {e}"));
-            assert_eq!((t.name.as_str(), t.file_count), ("a", 1), "{entries:?}");
+            assert_eq!((t.name.as_str(), t.file_count), ("a", 2), "{entries:?}");
         }
 
         // A contiguous file stays a file, its path ending in `/` or not: npm
@@ -952,7 +956,8 @@ mod tests {
         // hands npm, which are the files here (30 + 100 + 7 + 7 + 5), a
         // directory and links counting nothing. The data of a GNU long
         // name and of a PAX header and an entry of a type node-tar skips
-        // are no part of it (#600).
+        // are no part of it (#600). `file_count` is the five files and the
+        // directory (#913).
         let long_gnu = format!("package/{}.js\0", "n".repeat(150));
         let long_pax = pax_record("path", &format!("package/{}.js", "p".repeat(150)));
         let mut tar = Vec::new();
@@ -981,13 +986,13 @@ mod tests {
         raw_entry(&mut tar, "package/contig", b'7', 5, b"conti");
         raw_entry(&mut tar, "package/unknown", b'Z', 600, &[b'u'; 600]);
         let t = read(&finish(tar.clone())[..], DEFAULT_MAX_UNPACKED_BYTES).unwrap();
-        assert_eq!((t.file_count, t.unpacked_size), (5, 149));
+        assert_eq!((t.file_count, t.unpacked_size), (6, 149));
 
         // A link whose header gives it a body: node-tar reads the body, and
         // npm counts its size (`unpackedSize: 449`).
         link_entry(&mut tar, "package/symbody", b'2', "index.js", &[b's'; 300]);
         let t = read(&finish(tar.clone())[..], DEFAULT_MAX_UNPACKED_BYTES).unwrap();
-        assert_eq!((t.file_count, t.unpacked_size), (5, 449));
+        assert_eq!((t.file_count, t.unpacked_size), (6, 449));
 
         // What is no part of the size still counts toward the bound: the
         // archive holds 1 254 bytes of data, 449 of them npm's.
