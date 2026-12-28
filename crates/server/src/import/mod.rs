@@ -207,6 +207,60 @@ const NAMES_PAGE: usize = 20;
 /// Entries of an apt `Packages` index a scan page records.
 const APT_PAGE: usize = 500;
 
+/// Where an apt scan is, as the import stores it: `<component>/<architecture>
+/// <entries recorded>`, and `@<SHA-256>` of the index they were read from,
+/// as `Release` lists its first file. An index another run reads may be
+/// another one, whose entries have moved.
+///
+/// An instance of a release that knows no digest takes the entries recorded
+/// for unreadable, and reads the index from its start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AptCursor<'a> {
+    /// The index's ([`forge_format_apt::import::Index::key`]).
+    key: &'a str,
+    recorded: usize,
+    /// `None` at the start of an index, and in a cursor of a release that
+    /// stored none.
+    sha256: Option<&'a str>,
+}
+
+impl<'a> AptCursor<'a> {
+    fn parse(cursor: &'a str) -> Option<Self> {
+        let (key, at) = cursor.rsplit_once(' ')?;
+        let (recorded, sha256) = match at.split_once('@') {
+            Some((recorded, sha256)) => (recorded, Some(sha256)),
+            None => (at, None),
+        };
+        Some(AptCursor {
+            key,
+            recorded: recorded.parse().unwrap_or(0),
+            sha256,
+        })
+    }
+
+    /// How many entries of the index `key` are recorded already, when
+    /// `Release` lists it as `sha256` now: none unless it is the index they
+    /// were read from. It is then read from its start again; an item
+    /// recorded already is not recorded twice.
+    fn offset_in(&self, key: &str, sha256: Option<&str>) -> usize {
+        if self.key == key && self.sha256.is_some() && self.sha256 == sha256 {
+            self.recorded
+        } else {
+            0
+        }
+    }
+}
+
+impl std::fmt::Display for AptCursor<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.key, self.recorded)?;
+        match self.sha256 {
+            Some(sha256) => write!(f, "@{sha256}"),
+            None => Ok(()),
+        }
+    }
+}
+
 /// The most package ids or images an import names.
 pub const MAX_NAMES: usize = 10_000;
 
@@ -1248,12 +1302,11 @@ impl Run<'_> {
         }
     }
 
-    /// apt: the page after `cursor` of the indexes the distribution's
-    /// `Release` names, by component and architecture: [`APT_PAGE`] entries
-    /// of an index at a time, its cursor `<component>/<architecture>
-    /// <entries recorded>`. The `Release` is read once a run, and so is
-    /// each index; an index of a component Forge does not publish is an
-    /// item that fails.
+    /// apt: the page after `cursor` ([`AptCursor`]) of the indexes the
+    /// distribution's `Release` names, by component and architecture:
+    /// [`APT_PAGE`] entries of an index at a time. The `Release` is read
+    /// once a run, and so is each index; an index of a component Forge does
+    /// not publish is an item that fails.
     async fn apt_page(
         &self,
         source: &AptSource,
@@ -1272,13 +1325,10 @@ impl Run<'_> {
             }
         };
         let indexes = release.indexes();
-        let (key, offset) = match cursor.and_then(|c| c.rsplit_once(' ')) {
-            Some((key, offset)) => (Some(key), offset.parse::<usize>().unwrap_or(0)),
-            None => (None, 0),
-        };
+        let cursor = cursor.and_then(AptCursor::parse);
         // The cursor's index, or (the source's `Release` changed since) the
         // first after where it would be.
-        let position = match key.and_then(|key| key.rsplit_once('/')) {
+        let position = match cursor.and_then(|c| c.key.rsplit_once('/')) {
             None => 0,
             Some(at) => indexes
                 .iter()
@@ -1292,15 +1342,18 @@ impl Run<'_> {
                 walked: None,
             });
         };
-        let offset = if Some(index.key().as_str()) == key {
-            offset
-        } else {
-            0
-        };
+        let key = index.key();
+        let sha256 = index.files.first().map(|file| file.sha256.as_str());
+        let offset = cursor.map_or(0, |c| c.offset_in(&key, sha256));
         let after = |position: usize| {
-            indexes
-                .get(position + 1)
-                .map(|next| format!("{} 0", next.key()))
+            indexes.get(position + 1).map(|next| {
+                AptCursor {
+                    key: &next.key(),
+                    recorded: 0,
+                    sha256: None,
+                }
+                .to_string()
+            })
         };
         if let Some(problem) = apt::component_problem(&index.component) {
             return Ok(Page {
@@ -1324,10 +1377,10 @@ impl Run<'_> {
         let entries = {
             let mut cached = self.apt_index.lock().await;
             match &*cached {
-                Some((cached_key, entries)) if *cached_key == index.key() => entries.clone(),
+                Some((cached_key, entries)) if *cached_key == key => entries.clone(),
                 _ => {
                     let entries = Arc::new(source.packages(&release, index).await?);
-                    *cached = Some((index.key(), entries.clone()));
+                    *cached = Some((key.clone(), entries.clone()));
                     entries
                 }
             }
@@ -1339,7 +1392,14 @@ impl Run<'_> {
             .map(|entry| deb_item(&index.component, entry))
             .collect();
         let next = if end < entries.len() {
-            Some(format!("{} {end}", index.key()))
+            Some(
+                AptCursor {
+                    key: &key,
+                    recorded: end,
+                    sha256,
+                }
+                .to_string(),
+            )
         } else {
             after(position)
         };
@@ -2861,6 +2921,29 @@ pub fn password_secret(password: Option<String>) -> Option<PlaintextSecret> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_apt_cursor_continues_in_the_index_it_was_read_from_alone() {
+        let (this, other) = ("a".repeat(64), "b".repeat(64));
+        let stored = format!("non-free/firmware/amd64 1000@{this}");
+        let cursor = AptCursor::parse(&stored).unwrap();
+        assert_eq!(cursor.to_string(), stored);
+        assert_eq!(
+            cursor.offset_in("non-free/firmware/amd64", Some(&this)),
+            1000
+        );
+        // Another content, another index.
+        assert_eq!(cursor.offset_in("non-free/firmware/amd64", Some(&other)), 0);
+        assert_eq!(cursor.offset_in("non-free/firmware/arm64", Some(&this)), 0);
+
+        // The start of an index, and a cursor 2.2 stored.
+        for (stored, recorded) in [("main/amd64 0", 0), ("main/amd64 1000", 1000)] {
+            let cursor = AptCursor::parse(stored).unwrap();
+            assert_eq!((cursor.key, cursor.recorded), ("main/amd64", recorded));
+            assert_eq!(cursor.to_string(), stored);
+            assert_eq!(cursor.offset_in("main/amd64", Some(&this)), 0);
+        }
+    }
 
     #[test]
     fn a_nuget_placeholder_date_is_no_publish_time() {

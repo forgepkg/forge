@@ -302,7 +302,9 @@ as `apt-get` does, and copies every binary package of the distribution:
   that does not match the size and SHA-256 `Release` lists fails the scan:
   the import fails, and can be resumed once the source is consistent again.
   The scan records an index's packages 500 at a time; its cursor is the
-  index and how far into it the scan got.
+  index, how far into it the scan got, and the index's SHA-256. An import
+  resumed after the source changed that index reads it again from its
+  start; a package recorded already is not recorded twice.
 - **Packages.** Each `.deb` is downloaded from `<url>/<Filename>`, checked
   against the `Size` and `SHA256` (and `SHA512`, where listed) of its index
   entry, must be the package, version and architecture the entry names, and
