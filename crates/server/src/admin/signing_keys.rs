@@ -85,7 +85,9 @@ fn problem(status: StatusCode, message: impl Into<String>) -> Response {
 
 fn index_error(e: indexes::IndexError) -> Response {
     match e {
-        indexes::IndexError::Unavailable(m) => problem(StatusCode::SERVICE_UNAVAILABLE, m),
+        indexes::IndexError::Unavailable(m) | indexes::IndexError::NoSigner(m) => {
+            problem(StatusCode::SERVICE_UNAVAILABLE, m)
+        }
         indexes::IndexError::Internal(m) => {
             tracing::error!(error = %m, "signing keys failed");
             problem(StatusCode::INTERNAL_SERVER_ERROR, "internal error")

@@ -2270,7 +2270,7 @@ fn format_failed(repo: &Repository, e: &dyn std::fmt::Display) -> Response {
 /// An index that could not be made, as the answer to the request.
 fn index_error(repo: &Repository, e: crate::indexes::IndexError) -> Response {
     match e {
-        crate::indexes::IndexError::Unavailable(m) => (
+        crate::indexes::IndexError::Unavailable(m) | crate::indexes::IndexError::NoSigner(m) => (
             StatusCode::SERVICE_UNAVAILABLE,
             [(header::RETRY_AFTER, "30")],
             m,

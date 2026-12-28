@@ -695,6 +695,150 @@ async fn by_hash_copies_stay_a_day_after_the_index_is_replaced() {
 }
 
 /// Send `method path` as it is (no client-side normalization).
+/// A server with a database of its own, and an apt hosted repository with
+/// the package `hello`, its index made.
+async fn indexed() -> (TestServer, String, Apt) {
+    let srv = common::start_with(
+        common::fresh_pool().await,
+        common::ServerOpts {
+            bootstrap_admin: Some((format!("admin{}@example.com", unique()), "adminpw".into())),
+            ..Default::default()
+        },
+    )
+    .await;
+    let name = format!("aptbusy{}", unique());
+    create(
+        &srv,
+        json!({"name": name, "kind": "hosted", "format": "apt", "options": {"distribution": "stable"}}),
+    )
+    .await;
+    let apt = Apt::new(&srv, &name).await;
+    let (status, text) = apt.post(&deb("hello", "1.0", "amd64", "utils")).await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    apt.text("dists/stable/InRelease").await;
+    (srv, name, apt)
+}
+
+/// A request that finds the index current does not wait for one that is
+/// making it: a slow generation holds up only those that need it (#765).
+#[tokio::test]
+async fn a_current_index_is_served_while_another_is_made() {
+    let (srv, _, apt) = indexed().await;
+    let first = apt.text("dists/stable/InRelease").await;
+
+    // A request that found another package makes the index with it, and
+    // waits where it stores it.
+    let mut blocker = srv.pool.begin().await.unwrap();
+    sqlx::query("SELECT fingerprint FROM repository_index FOR UPDATE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let other = deb("other", "1.0", "amd64", "utils");
+    assert_eq!(apt.post(&other).await.0, StatusCode::CREATED);
+    let making = tokio::spawn({
+        let request = apt.req(reqwest::Method::GET, "dists/stable/InRelease");
+        async move { request.send().await.unwrap().text().await.unwrap() }
+    });
+    common::wait_for_lock_wait(&srv.pool, &["%FROM repository_index%FOR UPDATE%"]).await;
+
+    // The package is deleted again: the stored index is the current one.
+    let resp = apt
+        .req(
+            reqwest::Method::DELETE,
+            "pool/main/o/other/other_1.0_amd64.deb",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.status());
+    let served = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        apt.text("dists/stable/InRelease"),
+    )
+    .await
+    .expect("served while the other request makes its index");
+    assert_eq!(served, first);
+    assert!(!making.is_finished());
+
+    blocker.rollback().await.unwrap();
+    assert_eq!(making.await.unwrap(), first);
+}
+
+/// A repository that changes faster than its index is made, or whose index
+/// cannot be made, serves the last one, whole, instead of 503 or 500; the
+/// requests waiting behind a failure do not each repeat it (#765).
+#[tokio::test]
+async fn the_last_index_is_served_while_no_newer_one_can_be_made() {
+    const PACKAGES: &str = "dists/stable/main/binary-amd64/Packages";
+    let (srv, _, apt) = indexed().await;
+    let first = apt.text("dists/stable/InRelease").await;
+    let packages = apt.text(PACKAGES).await;
+
+    // Whatever stores an index finds a package changed since it was read.
+    let on_store = async |statement: &str| {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE SEQUENCE IF NOT EXISTS index_attempts;
+             CREATE OR REPLACE FUNCTION on_store() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 PERFORM nextval('index_attempts');
+                 {statement};
+                 RETURN NEW;
+             END $$;
+             CREATE OR REPLACE TRIGGER on_store BEFORE INSERT ON repository_index
+             FOR EACH ROW EXECUTE FUNCTION on_store();"
+        )))
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    };
+    on_store("PERFORM pg_sleep(0.5); UPDATE component SET updated_at = clock_timestamp()").await;
+    let other = deb("other", "1.0", "amd64", "utils");
+    assert_eq!(apt.post(&other).await.0, StatusCode::CREATED);
+    let served = futures_util::future::join_all((0..8).map(|n| {
+        let path = if n % 2 == 0 {
+            "dists/stable/InRelease"
+        } else {
+            PACKAGES
+        };
+        apt.get(path)
+    }))
+    .await;
+    for (n, (status, body)) in served.into_iter().enumerate() {
+        assert_eq!(status, StatusCode::OK);
+        let expected = if n % 2 == 0 { &first } else { &packages };
+        assert_eq!(String::from_utf8(body).unwrap(), *expected);
+    }
+    // One request tried, three times; the others waited for it.
+    let attempts: i64 = sqlx::query_scalar("SELECT last_value FROM index_attempts")
+        .fetch_one(&srv.pool)
+        .await
+        .unwrap();
+    assert_eq!(attempts, 3);
+
+    on_store("RAISE EXCEPTION 'no index today'").await;
+    assert_eq!(apt.text("dists/stable/InRelease").await, first);
+
+    // A repository without an index yet has none to serve.
+    let name = format!("aptnone{}", unique());
+    create(
+        &srv,
+        json!({"name": name, "kind": "hosted", "format": "apt", "options": {"distribution": "stable"}}),
+    )
+    .await;
+    let none = Apt::new(&srv, &name).await;
+    let (status, _) = none.get("dists/stable/InRelease").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    // Once it can be made, the index has the new package.
+    sqlx::raw_sql("DROP TRIGGER on_store ON repository_index")
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    assert_ne!(apt.text("dists/stable/InRelease").await, first);
+    assert!(apt.text(PACKAGES).await.contains("Package: other\n"));
+    assert_eq!(none.get("dists/stable/InRelease").await.0, StatusCode::OK);
+}
+
 async fn raw_status(srv: &TestServer, method: &str, path: &str, auth: &str) -> u16 {
     let addr = srv.base_url.trim_start_matches("http://");
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
