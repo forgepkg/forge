@@ -50,7 +50,7 @@ for the bucket `forge`; MinIO and Ceph RGW use the same action names):
 - `s3:ListBucket` is what the bucket check (HeadBucket, at startup and in
   `/readyz`) needs, and without it S3 answers a lookup of a missing key with
   403 instead of 404.
-- `s3:PutObject` covers multipart uploads too (large pushes and proxied
+- `s3:PutObject` covers multipart uploads too (very large pushes and proxied
   downloads); `s3:AbortMultipartUpload` discards an interrupted one.
 - `s3:DeleteObject` is not optional. When a package is deleted or retention
   evicts a version, garbage collection deletes the blob through the outbox.
@@ -1981,7 +1981,8 @@ from it.
 
 ### S3 bucket lifecycle
 
-Large pushes and proxied downloads are uploaded with S3 multipart uploads. An
+Pushes and proxied downloads of 1 GiB and more (`s3.multipart_threshold`) are
+uploaded with S3 multipart uploads, smaller ones with one PUT. A multipart
 upload that is interrupted (client disconnect, process restart) leaves its
 parts in the bucket, invisible but billed. Add a lifecycle rule that aborts
 incomplete multipart uploads, for example after one day:
