@@ -579,9 +579,13 @@ async fn a_bearer_of_the_requests_own_wins_over_the_headers_on_the_registry() {
     let srv = proxied().await;
     let realm = create_realm(&srv, false).await;
     let n = common::unique();
-    // The network's account reads every repository, the token's account none.
+    // The networks' accounts read every repository, the token's account none.
     let office = format!("office{n}@example.com");
     let office_id = create_account(&srv, &realm, &office, "reader").await;
+    // Its own account for the headers alone, so that `office` has no use
+    // recorded before the requests that must not record one.
+    let branch = format!("branch{n}@example.com");
+    let branch_id = create_account(&srv, &realm, &branch, "reader").await;
     let ci = format!("ci{n}@example.com");
     let ci_id = create_account(&srv, &realm, &ci, "roles_only").await;
     let (u, p) = srv.admin_basic();
@@ -610,12 +614,8 @@ async fn a_bearer_of_the_requests_own_wins_over_the_headers_on_the_registry() {
         token["id"].as_i64().unwrap(),
         token["token"].as_str().unwrap(),
     );
-    let office_says = |path: &str| {
-        realm.named(
-            srv.client().get(format!("{}/v2/{path}", srv.base_url)),
-            &office,
-        )
-    };
+    let get = |path: &str| srv.client().get(format!("{}/v2/{path}", srv.base_url));
+    let office_says = |path: &str| realm.named(get(path), &office);
     let manifest = format!("{repo}/app/manifests/1");
     let send = |rb: RequestBuilder| async move {
         let resp = rb.send().await.unwrap();
@@ -629,13 +629,12 @@ async fn a_bearer_of_the_requests_own_wins_over_the_headers_on_the_registry() {
         (status, challenge, body)
     };
 
-    // No Bearer: the request runs as the network's account, which may read
-    // the repository, and so learns that the image does not exist.
-    let (status, _, body) = send(office_says(&manifest)).await;
+    // No Bearer: the request runs as the account the headers name, which may
+    // read the repository, and so learns that the image does not exist.
+    let (status, _, body) = send(realm.named(get(&manifest), &branch)).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["errors"][0]["code"], json!("MANIFEST_UNKNOWN"));
-    assert!(used(&srv, office_id).await, "the headers alone");
-    forget_use(&srv, office_id).await;
+    assert!(used(&srv, branch_id).await, "the headers alone");
 
     // A live API token: signed in as its account, which may not read it.
     let (status, _, body) = send(office_says("").bearer_auth(token)).await;
@@ -693,8 +692,7 @@ async fn a_bearer_of_the_requests_own_wins_over_the_headers_on_the_registry() {
 
     // Without the headers nothing named a caller to mistake the token for:
     // the request goes on without credentials, challenged as such.
-    let plain = srv.client().get(format!("{}/v2/", srv.base_url));
-    let (status, challenge, body) = send(plain.bearer_auth("not-a-token")).await;
+    let (status, challenge, body) = send(get("").bearer_auth("not-a-token")).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(
         body["errors"][0]["message"],
