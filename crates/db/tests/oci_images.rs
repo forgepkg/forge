@@ -24,7 +24,7 @@ async fn rows_read(conn: &mut sqlx::PgConnection) -> i64 {
     .unwrap()
 }
 
-/// Reading a repository's images batch by batch with `list_images_after`
+/// Reading a repository's images batch by batch with `image_names_after`
 /// reads each manifest a bounded number of times, however many batches came
 /// before: an `OFFSET` page reads every image before it again, so reading
 /// them all costs the square of their number.
@@ -72,15 +72,15 @@ async fn reading_every_image_by_name_reads_each_manifest_a_few_times() {
     let mut listed = Vec::new();
     let mut after = String::new();
     loop {
-        let batch = oci_dao::list_images_after(&mut *tx, repo, "app", &after, 1000)
+        let batch = oci_dao::image_names_after(&mut *tx, repo, "app", &after, 1000)
             .await
             .unwrap();
         let full = batch.len() == 1000;
         let Some(last) = batch.last() else {
             break;
         };
-        after = last.image.clone();
-        listed.extend(batch.into_iter().map(|image| image.image));
+        after = last.clone();
+        listed.extend(batch);
         if !full {
             break;
         }
@@ -93,7 +93,7 @@ async fn reading_every_image_by_name_reads_each_manifest_a_few_times() {
     );
     assert_eq!(listed[0], "team/app-00000");
     assert!(
-        read < 3 * IMAGES,
+        read < 2 * IMAGES,
         "listing {IMAGES} images read {read} manifest rows"
     );
 }

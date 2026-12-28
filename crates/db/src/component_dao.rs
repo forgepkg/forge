@@ -180,21 +180,23 @@ pub async fn repositories_having_names(
     if repository_ids.is_empty() || names.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = sqlx::query!(
+    // Not `query!`, whose statements are always kept: a group's search asks
+    // about every id its members list, tens of thousands. A statement that is
+    // not kept is planned for the names it has, so that many are hashed rather
+    // than looked up one by one.
+    sqlx::query_as(
         r#"
-        SELECT DISTINCT repository_id, name
-        FROM component
-        WHERE repository_id = ANY($1) AND name = ANY($2)
+        SELECT DISTINCT c.repository_id, c.name
+        FROM unnest($2::text[]) AS n(name)
+        JOIN component c ON c.name = n.name
+        WHERE c.repository_id = ANY($1)
         "#,
-        repository_ids,
-        names,
     )
+    .bind(repository_ids)
+    .bind(names)
+    .persistent(names.len() <= 100)
     .fetch_all(pool)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| (row.repository_id, row.name))
-        .collect())
+    .await
 }
 
 /// Set the `listed` flag on a specific component version. Returns whether a row

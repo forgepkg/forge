@@ -402,6 +402,17 @@ pub async fn reset_for_new_upstream(
     )
     .execute(&mut **tx)
     .await?;
+    // Lock every row first: a delete updates the packages' rows
+    // (`proxy_cached_package`), and a download finishing meanwhile locks its
+    // version's row before its package's.
+    sqlx::query!(
+        "SELECT count(*) FROM (
+             SELECT 1 FROM proxy_cached_version WHERE repository_id = $1 ORDER BY id FOR UPDATE
+         ) locked",
+        repository_id,
+    )
+    .fetch_one(&mut **tx)
+    .await?;
     let deleted = sqlx::query!(
         r#"
         DELETE FROM proxy_cached_version

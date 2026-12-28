@@ -53,7 +53,8 @@ const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 /// ([`FormatSpec::config_summary`]).
 const CHART_KEY: &str = "chart";
 
-/// Rows read at a time when visibility filtering or merging needs every image.
+/// Image names read at a time when visibility filtering or merging needs every
+/// image's.
 const IMAGE_BATCH_SIZE: i64 = 1000;
 const DEFAULT_TAKE: usize = 50;
 const MAX_TAKE: usize = 200;
@@ -318,18 +319,13 @@ async fn image_page(
         }
         PackageFilter::DenyAll => Ok((0, Vec::new())),
         filter => {
-            let mut images = Vec::new();
-            for_each_image(state, repo.id, &query.q, |image| {
-                if filter.allows(&image.image) {
-                    images.push(image);
-                }
-            })
-            .await?;
-            let total = images.len();
-            Ok((
-                total,
-                images.into_iter().skip(query.skip).take(take).collect(),
-            ))
+            let mut names = image_names(state, repo.id, &query.q).await?;
+            names.retain(|image| filter.allows(image));
+            let total = names.len();
+            let page: Vec<String> = names.into_iter().skip(query.skip).take(take).collect();
+            let repos = vec![repo.id; page.len()];
+            let images = oci_dao::image_summaries(&state.pool, &repos, &page).await?;
+            Ok((total, images))
         }
     }
 }
@@ -339,11 +335,12 @@ async fn image_page(
 /// members serve it (the registry's `GroupMembers`). An image is listed
 /// with the counts of the highest priority member serving it.
 ///
-/// Each leaf's images are read a batch at a time by name (a keyset scan,
-/// [`oci_dao::list_images_after`]), so a listing costs what the members
-/// hold, once. Whether an owner holds an image is asked only of the images
-/// a leaf that is no owner would list, a batch at a time: an owner's other
-/// images are never read.
+/// The total and the page's place in it need every image the group serves,
+/// but only by name: each leaf's names are read a batch at a time from an
+/// index ([`oci_dao::image_names_after`]), and the tags and manifests of the
+/// page's images alone (#839). Whether an owner holds an image is asked only
+/// of the images a leaf that is no owner would list, a batch at a time: an
+/// owner's other images are never read.
 async fn group_image_page(
     state: &AppState,
     principal: &Principal,
@@ -361,13 +358,14 @@ async fn group_image_page(
         .await
         .map_err(failure_response)?;
     let owners = members.owner_ids();
-    let mut merged: BTreeMap<String, oci_dao::ImageSummary> = BTreeMap::new();
+    // Each image, with the leaf it is listed from.
+    let mut merged: BTreeMap<String, i64> = BTreeMap::new();
     for (position, leaf) in members.leaves() {
         // An owner serves what it holds whoever else holds it.
         let asks_owners = members.asks_owners() && !owners.contains(&leaf.id);
         let mut after = String::new();
         loop {
-            let batch = oci_dao::list_images_after(
+            let batch = oci_dao::image_names_after(
                 &state.pool,
                 leaf.id,
                 &query.q,
@@ -380,19 +378,17 @@ async fn group_image_page(
             let Some(last) = batch.last() else {
                 break;
             };
-            after = last.image.clone();
-            let candidates: Vec<oci_dao::ImageSummary> = batch
+            after = last.clone();
+            let candidates: Vec<String> = batch
                 .into_iter()
-                .filter(|image| {
-                    !merged.contains_key(&image.image) && group_filter.allows(&image.image)
-                })
+                .filter(|image| !merged.contains_key(image) && group_filter.allows(image))
                 .collect();
             // Owned or not makes a difference only where nothing else
             // (a reserved prefix) keeps the image to the owners already.
             let ask: Vec<String> = candidates
                 .iter()
-                .filter(|image| asks_owners && !members.owners_only(&image.image, false))
-                .map(|image| image.image.clone())
+                .filter(|image| asks_owners && !members.owners_only(image, false))
+                .cloned()
                 .collect();
             let owned: HashSet<String> = if ask.is_empty() {
                 HashSet::new()
@@ -404,9 +400,9 @@ async fn group_image_page(
                     .collect()
             };
             for image in candidates {
-                let owners_only = members.owners_only(&image.image, owned.contains(&image.image));
-                if members.serves(position, &image.image, owners_only) {
-                    merged.insert(image.image.clone(), image);
+                let owners_only = members.owners_only(&image, owned.contains(&image));
+                if members.serves(position, &image, owners_only) {
+                    merged.insert(image, leaf.id);
                 }
             }
             if !full {
@@ -415,31 +411,27 @@ async fn group_image_page(
         }
     }
     let total = merged.len();
-    let images = merged.into_values().skip(query.skip).take(take).collect();
+    let (page, repos): (Vec<String>, Vec<i64>) =
+        merged.into_iter().skip(query.skip).take(take).unzip();
+    let images = oci_dao::image_summaries(&state.pool, &repos, &page)
+        .await
+        .map_err(db_error)?;
     Ok((total, images))
 }
 
-/// Call `each` with every image of repository `repository_id` matching
-/// `q`, read [`IMAGE_BATCH_SIZE`] at a time by name.
-async fn for_each_image(
-    state: &AppState,
-    repository_id: i64,
-    q: &str,
-    mut each: impl FnMut(oci_dao::ImageSummary),
-) -> sqlx::Result<()> {
-    let mut after = String::new();
+/// The names of repository `repository_id`'s images matching `q`, by name,
+/// read [`IMAGE_BATCH_SIZE`] at a time.
+async fn image_names(state: &AppState, repository_id: i64, q: &str) -> sqlx::Result<Vec<String>> {
+    let mut names: Vec<String> = Vec::new();
     loop {
-        let images =
-            oci_dao::list_images_after(&state.pool, repository_id, q, &after, IMAGE_BATCH_SIZE)
+        let after = names.last().map_or("", String::as_str);
+        let batch =
+            oci_dao::image_names_after(&state.pool, repository_id, q, after, IMAGE_BATCH_SIZE)
                 .await?;
-        let full = images.len() as i64 == IMAGE_BATCH_SIZE;
-        let Some(last) = images.last() else {
-            return Ok(());
-        };
-        after = last.image.clone();
-        images.into_iter().for_each(&mut each);
+        let full = batch.len() as i64 == IMAGE_BATCH_SIZE;
+        names.extend(batch);
         if !full {
-            return Ok(());
+            return Ok(names);
         }
     }
 }
