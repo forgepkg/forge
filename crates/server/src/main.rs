@@ -204,6 +204,14 @@ async fn run(config: Config) -> anyhow::Result<()> {
         .context("load the registry token key")?;
     let state =
         AppState::new(pool, blob_store, cache, config, envelope).with_registry_keys(registry_keys);
+    // Known before the first request: without the realms, a database lost
+    // right after the start would refuse every request a trusted proxy
+    // forwards, trusted-header realm or not (#607).
+    state
+        .realms
+        .snapshot()
+        .await
+        .context("read the auth realms")?;
     // No docker repository may have the host of an alias base URL.
     forge_server::app::check_alias_hosts(&state).await?;
     let layer = principal_layer(&state)?;

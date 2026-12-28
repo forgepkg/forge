@@ -599,7 +599,7 @@ fn surface_of(path: &str) -> Surface {
         Surface::Browse
     } else if under("/auth") || under("/.well-known") || under("/api") || under("/-/npm/v1/oidc") {
         Surface::Auth
-    } else if matches!(path, "/healthz" | "/readyz" | "/version") {
+    } else if crate::health::is_health_path(path) {
         Surface::Health
     } else {
         Surface::Ui

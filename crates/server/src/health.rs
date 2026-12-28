@@ -34,6 +34,13 @@ use crate::state::AppState;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Whether `path` is one of [`health_router`]'s endpoints, which ignore who
+/// asks: the principal middleware then asks no trusted-header realm, whose
+/// answer may need the database.
+pub(crate) fn is_health_path(path: &str) -> bool {
+    matches!(path, "/healthz" | "/readyz" | "/version")
+}
+
 /// Router with the probe and version endpoints.
 pub fn health_router() -> Router<AppState> {
     Router::new()
