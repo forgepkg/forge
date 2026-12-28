@@ -101,8 +101,8 @@ impl Default for UpstreamHttpConfig {
 }
 
 /// Errors raised by upstream requests. They are logged: a URL in one is
-/// written by the client's [`UrlRedactor`], and the reqwest error in one has
-/// none.
+/// written by the client's [`UrlRedactor`] (but for an import's,
+/// [`UpstreamHttp::for_import`]), and the reqwest error in one has none.
 #[derive(Debug, thiserror::Error)]
 pub enum UpstreamError {
     /// Transport failure, including connect/read/total timeouts.
@@ -435,6 +435,8 @@ pub struct UpstreamHttp {
     repository: Option<Arc<str>>,
     /// How the URLs of its requests are written in spans, errors and logs.
     urls: UrlRedactor,
+    /// Errors name the URLs as they are ([`Self::for_import`]).
+    whole_error_urls: bool,
 }
 
 impl std::fmt::Debug for UpstreamHttp {
@@ -484,6 +486,7 @@ impl UpstreamHttp {
             lookup,
             repository: None,
             urls: UrlRedactor::default(),
+            whole_error_urls: false,
         })
     }
 
@@ -540,9 +543,29 @@ impl UpstreamHttp {
         }
     }
 
-    /// How this client writes the URLs of its requests in spans and errors.
+    /// [`Self::for_remote`] of an import's source, whose errors name the
+    /// URLs as they are: they are the answer to the administrator who gave
+    /// the source, for whom the URL is what to correct. What is logged of
+    /// them goes through [`Self::urls`] first.
+    pub fn for_import(&self, url: &str) -> Self {
+        UpstreamHttp {
+            whole_error_urls: true,
+            ..self.for_remote(url)
+        }
+    }
+
+    /// How the URLs of this client's requests are written in spans and logs.
     pub fn urls(&self) -> &UrlRedactor {
         &self.urls
+    }
+
+    /// `url` as this client's errors name it.
+    fn error_url(&self, url: &str) -> String {
+        if self.whole_error_urls {
+            url.to_string()
+        } else {
+            self.urls.url(url)
+        }
     }
 
     /// Count `bytes` fetched from the upstream, when this client is a
@@ -712,7 +735,7 @@ impl UpstreamHttp {
                 .send()
                 .await
                 .map_err(|source| UpstreamError::Transport {
-                    url: self.urls.url(&hop),
+                    url: self.error_url(&hop),
                     source: source.without_url(),
                 })?;
             let Some(next) = Url::parse(&hop)
@@ -723,7 +746,7 @@ impl UpstreamHttp {
             };
             if hops == self.config.max_redirects {
                 return Err(UpstreamError::TooManyRedirects {
-                    url: self.urls.url(url),
+                    url: self.error_url(url),
                     max: self.config.max_redirects,
                 });
             }
@@ -752,7 +775,7 @@ impl UpstreamHttp {
             return Ok(());
         };
         let refused = || UpstreamError::MetadataTarget {
-            url: self.urls.url(url),
+            url: self.error_url(url),
         };
         if is_metadata_target(&parsed) {
             return Err(refused());
@@ -822,7 +845,7 @@ impl UpstreamHttp {
             Revalidated::NotFound => Ok(None),
             // Not asked conditionally, so never answered so.
             Revalidated::NotModified(_) => Err(UpstreamError::Status {
-                url: self.urls.url(url),
+                url: self.error_url(url),
                 status: reqwest::StatusCode::NOT_MODIFIED,
             }),
         }
@@ -895,7 +918,7 @@ impl UpstreamHttp {
         }
         if !resp.status().is_success() {
             return Err(UpstreamError::Status {
-                url: self.urls.url(url),
+                url: self.error_url(url),
                 status: resp.status(),
             });
         }
@@ -906,13 +929,13 @@ impl UpstreamHttp {
             .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"));
         let limit = limit.min(self.config.max_metadata_bytes);
         let threshold = self.config.spool_memory_bytes;
-        let shown = self.urls.url(url);
-        let body = SpooledBody::read(resp, &shown, limit, threshold).await?;
+        let named = self.error_url(url);
+        let body = SpooledBody::read(resp, &named, limit, threshold).await?;
         self.count_bytes(body.len());
         if !gzip {
             return Ok(Revalidated::Modified(body, validators));
         }
-        let inflated = tokio::task::spawn_blocking(move || body.gunzip(&shown, limit, threshold))
+        let inflated = tokio::task::spawn_blocking(move || body.gunzip(&named, limit, threshold))
             .await
             .map_err(|e| UpstreamError::Io(std::io::Error::other(e)))??;
         Ok(Revalidated::Modified(inflated, validators))
@@ -929,7 +952,8 @@ pub struct SpooledBody {
 impl SpooledBody {
     /// Stream `resp` into a spool, failing as soon as more than `limit` bytes
     /// arrive (or the advertised `Content-Length` already exceeds it). `url`
-    /// is what the error names, as [`UpstreamHttp::urls`] writes it.
+    /// is what the error names: as [`UpstreamHttp::urls`] writes it when the
+    /// error is logged as it is.
     pub async fn read(
         mut resp: reqwest::Response,
         url: &str,

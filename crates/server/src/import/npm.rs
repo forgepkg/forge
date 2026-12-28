@@ -55,7 +55,7 @@ impl NpmRegistry {
         password: Option<PlaintextSecret>,
     ) -> Self {
         NpmRegistry {
-            http: http.for_remote(url),
+            http: http.for_import(url),
             url: url.trim_end_matches('/').to_string(),
             username,
             password,

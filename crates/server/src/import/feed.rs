@@ -61,7 +61,7 @@ impl Feed {
         password: Option<PlaintextSecret>,
     ) -> Result<Feed, SourceError> {
         let mut feed = Feed {
-            http: http.for_remote(url),
+            http: http.for_import(url),
             format,
             remote: Remote {
                 url: url.to_string(),

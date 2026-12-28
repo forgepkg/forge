@@ -150,7 +150,7 @@ impl AptSource {
         keys: Option<Keyring>,
     ) -> Self {
         AptSource {
-            http: http.for_remote(url),
+            http: http.for_import(url),
             url: url.trim_end_matches('/').to_string(),
             distribution: distribution.to_string(),
             username,
@@ -225,7 +225,7 @@ impl AptSource {
         let config = self.http.config();
         let body = SpooledBody::read(
             response,
-            &self.http.urls().url(url),
+            url,
             config.max_metadata_bytes,
             config.spool_memory_bytes,
         )
