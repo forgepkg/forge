@@ -8,10 +8,13 @@
 #      debian:bookworm container adds the source with signed-by and
 #      credentials in /etc/apt/auth.conf.d, runs apt-get update (no warning),
 #      installs a package, and upgrades it after a newer version is uploaded;
-#   2. key rotation: adds a second signing key; InRelease and Release.gpg
+#   2. architectures: a repository of one `all` package, then of an amd64
+#      one too: apt-get goes on installing the `all` package on arm64, which
+#      the repository holds no package of, and on amd64 (#766);
+#   3. key rotation: adds a second signing key; InRelease and Release.gpg
 #      verify with either key alone, and apt-get update trusting only the
 #      old key still has no warning; the old key is then deleted;
-#   3. proxy: a mock Debian mirror (dpkg-scanpackages, signed with its own
+#   4. proxy: a mock Debian mirror (dpkg-scanpackages, signed with its own
 #      key, by-hash copies, a package below pool/updates/ as in the security
 #      archive) behind a proxy repository; apt-get installs
 #      through it, then installs again in a fresh container while the mirror
@@ -229,6 +232,43 @@ touch "$work/client/newer"
 wait "$container" || fail "the install and upgrade failed"
 grep -q 'upgraded to 1.1-1' "$work/apt-hosted-install.log" || fail "no upgrade"
 rm -f "$work/client/newer"
+
+step "architectures: all packages stay in reach of hosts of any architecture"
+admin POST /admin/repositories \
+  '{"name":"apt-mixed","kind":"hosted","format":"apt","options":{"distribution":"bookworm"}}' >/dev/null
+mixed="$base/repository/apt-mixed"
+mixed_auth="machine $mixed\nlogin admin@example.com\npassword $token\n"
+curl -fsS "${auth[@]}" -o "$work/client/key-mixed.asc" "$mixed/key.asc"
+mixed_source=$(apt_source "deb [signed-by=/client/key-mixed.asc] $mixed/ bookworm main" "$mixed_auth")
+# apt as on an arm64 host: an `all` package installs on any. The status file
+# is an empty one, for the container's own packages are amd64's, which apt
+# would find broken.
+as_arm64=': > /tmp/no-status
+printf '\''APT::Architecture "arm64";\nAPT::Architectures "arm64";\nDir::State::status "/tmp/no-status";\n'\'' > /etc/apt/apt.conf.d/98arm64'
+deb forge-script 1.0 all
+deb forge-agent 2.0 amd64
+expect_status 201 "${auth[@]}" --upload-file "$work/debs/forge-script_1.0_all.deb" "$mixed/"
+apt_container arm64-all-only "$mixed_source
+$as_arm64
+apt-get update
+apt-get install -y forge-script
+forge-script | grep -qx 'forge-script 1.0'"
+expect_status 201 "${auth[@]}" --upload-file "$work/debs/forge-agent_2.0_amd64.deb" "$mixed/"
+curl -fsS "${auth[@]}" -o "$work/Release" "$mixed/dists/bookworm/Release"
+grep -q '^Architectures: all amd64$' "$work/Release" || fail "Release architectures: $(cat "$work/Release")"
+apt_container arm64-unlisted "$mixed_source
+$as_arm64
+apt-get update
+apt-get install -y forge-script
+forge-script | grep -qx 'forge-script 1.0'"
+# amd64 finds it in binary-amd64 and binary-all: one version, fetched once.
+apt_container amd64-listed "$mixed_source
+apt-get update
+[ \"\$(apt-cache show forge-script | grep -c '^Version: ')\" = 1 ]
+[ \"\$(apt-get install -y --print-uris forge-script | grep -c '^.http')\" = 1 ]
+apt-get install -y forge-script forge-agent
+forge-script | grep -qx 'forge-script 1.0'
+forge-agent | grep -qx 'forge-agent 2.0'"
 
 step "key rotation: both keys sign until the old one is deleted"
 old=$(admin GET /admin/repositories/apt-internal/signing-keys | jq -r '.[0].fingerprint')

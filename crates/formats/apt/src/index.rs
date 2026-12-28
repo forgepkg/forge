@@ -3,8 +3,10 @@
 //! For each component and architecture, `Packages` lists every version
 //! with its control data, where it is in the pool, its size and SHA-256
 //! (also as `Packages.gz` and `Packages.xz`). Architecture `all` packages
-//! are listed under every architecture of their component, and under
-//! `binary-all`. `Release` names every index file with its size and
+//! are listed under every architecture of their component, for apt before
+//! 1.1, which reads no `binary-all`, and under `binary-all`, for hosts of an
+//! architecture the repository holds no package of; apt takes the two for
+//! one version. `Release` names every index file with its size and
 //! SHA-256, and says `Acquire-By-Hash: yes`: every index file is also
 //! published under `by-hash/SHA256/<sha256>`, so a client that read one
 //! `Release` finds the `Packages` it names even once a newer index
@@ -128,14 +130,9 @@ pub fn render(
     if components.is_empty() {
         components.insert("main".into());
     }
-    let concrete: BTreeSet<String> = entries
-        .iter()
-        .filter(|e| e.architecture != "all")
-        .map(|e| e.architecture.clone())
-        .collect();
-    let mut architectures = concrete.clone();
-    let has_all = entries.iter().any(|e| e.architecture == "all");
-    if has_all || architectures.is_empty() {
+    let mut architectures: BTreeSet<String> =
+        entries.iter().map(|e| e.architecture.clone()).collect();
+    if architectures.is_empty() {
         architectures.insert("all".into());
     }
 
@@ -202,15 +199,7 @@ pub fn render(
         }
     }
 
-    let release = release(
-        info,
-        input,
-        &components,
-        &architectures,
-        &concrete,
-        has_all,
-        &listed,
-    )?;
+    let release = release(info, input, &components, &architectures, &listed)?;
     sink(IndexFile {
         path: format!("{base}/Release"),
         content: release.into_bytes(),
@@ -249,8 +238,6 @@ fn release(
     input: &IndexInput,
     components: &BTreeSet<String>,
     architectures: &BTreeSet<String>,
-    concrete: &BTreeSet<String>,
-    has_all: bool,
     listed: &[(String, usize, String)],
 ) -> Result<String, FormatError> {
     let date = chrono::DateTime::parse_from_rfc3339(&input.generated)
@@ -270,10 +257,10 @@ fn release(
     out.push_str(&format!("Architectures: {}\n", join(architectures)));
     out.push_str(&format!("Components: {}\n", join(components)));
     out.push_str(&format!("Description: {label}\n"));
-    if has_all && !concrete.is_empty() {
-        // `all` packages are in every architecture's Packages too.
-        out.push_str("No-Support-for-Architecture-all: Packages\n");
-    }
+    // No `No-Support-for-Architecture-all: Packages`, though every
+    // architecture's Packages lists the `all` packages too: it would keep a
+    // host of an architecture not listed here from reading `binary-all`,
+    // the only list it has (#766).
     out.push_str("Acquire-By-Hash: yes\n");
     out.push_str("SHA256:\n");
     let width = listed
@@ -426,7 +413,6 @@ mod tests {
         );
         assert!(release.contains("Components: contrib main\n"), "{release}");
         assert!(release.contains("Acquire-By-Hash: yes\n"), "{release}");
-        assert!(release.contains("No-Support-for-Architecture-all: Packages\n"));
         // Every listed file is there under its name and by its hash, with
         // the hash and size Release gives it.
         let entries: Vec<&str> = release.split("SHA256:\n").nth(1).unwrap().lines().collect();
@@ -448,6 +434,43 @@ mod tests {
         let signed = &file(&files, "dists/bookworm/Release").signed;
         assert_eq!(signed.len(), 2);
         assert_eq!(file(&files, "key.gpg").content, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn all_packages_stay_in_reach_of_an_architecture_not_listed() {
+        // An arm64 host reads `binary-all` alone here, and only while
+        // `Release` lists `all` and does not turn it away from `binary-all`
+        // (#766).
+        let tool = || package("Package: tool\nVersion: 1.0\nArchitecture: all\n", 1);
+        let agent = package("Package: agent\nVersion: 2.0\nArchitecture: amd64\n", 1);
+        let text = |files: &[IndexFile], path: &str| {
+            String::from_utf8(file(files, path).content.clone()).unwrap()
+        };
+        let before = collect(&INFO, &input(vec![tool()])).unwrap();
+        let after = collect(&INFO, &input(vec![agent, tool()])).unwrap();
+        for (files, architectures) in [(&before, "all"), (&after, "all amd64")] {
+            let release = text(files, "dists/bookworm/Release");
+            assert!(
+                release.contains(&format!("Architectures: {architectures}\n")),
+                "{release}"
+            );
+            assert!(
+                !release.contains("No-Support-for-Architecture-all"),
+                "{release}"
+            );
+        }
+        // Nothing about `tool` changed.
+        let all = text(&after, "dists/bookworm/main/binary-all/Packages");
+        assert!(all.starts_with("Package: tool\n"), "{all}");
+        assert_eq!(
+            all,
+            text(&before, "dists/bookworm/main/binary-all/Packages")
+        );
+        // apt before 1.1 reads no `binary-all`: `tool` is in amd64's list
+        // too, with the same stanza, which newer apt takes for one version.
+        let amd64 = text(&after, "dists/bookworm/main/binary-amd64/Packages");
+        assert!(amd64.starts_with("Package: agent\n"), "{amd64}");
+        assert!(amd64.ends_with(&format!("\n\n{all}")), "{amd64}");
     }
 
     #[test]

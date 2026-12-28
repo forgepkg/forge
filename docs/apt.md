@@ -55,7 +55,10 @@ prerelease label.
 The repository's **components** come from the packages' `Section`: a
 package of `Section: contrib/net` is in `contrib`, any other in `main`. Its
 **architectures** are those of its packages; an `all` package is listed
-under every one of them (and under `binary-all`).
+under every one of them and under `binary-all`, so that a host of any
+architecture finds it, also one the repository holds no package of. (apt
+reads `binary-all` since 1.1; an older one, as in Debian 8 and Ubuntu 14.04,
+finds the `all` packages only on an architecture of the repository.)
 
 Every component adds a `Packages` list of every architecture to the
 indexes, so both are bounded: an `Architecture` is `all` or one dpkg
