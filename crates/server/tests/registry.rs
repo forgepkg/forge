@@ -1011,6 +1011,72 @@ async fn immutable_tags_refuse_moving_a_tag_but_latest_may_move() {
 }
 
 #[tokio::test]
+async fn mutable_tags_name_the_tags_that_may_move_despite_immutable_tags() {
+    let srv = common::start().await;
+    let repo = repo_name("dock");
+    let created = create_repo(
+        &srv,
+        json!({"name": repo, "kind": "hosted", "format": "docker", "immutable_tags": true, "mutable_tags": ["base/*:10.*", " edge "]}),
+    )
+    .await;
+    assert_eq!(created["mutable_tags"], json!(["base/*:10.*", "edge"]));
+    assert_eq!(created["latest_mutable"], json!(false));
+    let oci = admin_oci(&srv).await;
+    let cfg = config("amd64");
+    // Push `image:tag`, then another manifest under the same tag: the status
+    // of the second push.
+    let moved = |app: &'static str, tag: &'static str| {
+        let (oci, cfg, name) = (&oci, &cfg, format!("{repo}/{app}"));
+        async move {
+            let layer = format!("layer {}", unique()).into_bytes();
+            oci.push_image(&name, tag, "amd64", &layer).await;
+            let layer = format!("layer {}", unique()).into_bytes();
+            oci.push_blob(&name, &layer).await;
+            let other = image(cfg, &[&layer]);
+            let resp = oci.put_manifest(&name, tag, OCI_MANIFEST, &other).await;
+            let status = resp.status().as_u16();
+            let served = oci.get(&name, &format!("manifests/{tag}")).await;
+            assert_eq!(
+                served.headers()["docker-content-digest"] == sha(&other).as_str(),
+                status == 201,
+                "{name}:{tag}"
+            );
+            status
+        }
+    };
+    for (app, tag, status) in [
+        ("base/runtime", "10.0", 201),
+        ("base/sdk/slim", "10.1", 201),
+        ("base/runtime", "11.0", 403),
+        ("app", "10.0", 403),
+        ("app", "edge", 201),
+        ("app", "latest", 403),
+    ] {
+        assert_eq!(moved(app, tag).await, status, "{app}:{tag}");
+    }
+
+    // An update replaces the list; one without it keeps it.
+    let path = format!("/admin/repositories/{repo}");
+    let put = |body: Value| {
+        let (srv, path) = (&srv, &path);
+        async move {
+            let resp = admin_put(srv, path, body).await;
+            assert_eq!(resp.status(), 200);
+            resp.json::<Value>().await.unwrap()
+        }
+    };
+    let view = put(json!({"mutable_tags": ["11.*"]})).await;
+    assert_eq!(view["mutable_tags"], json!(["11.*"]));
+    let view = put(json!({"online": true})).await;
+    assert_eq!(view["mutable_tags"], json!(["11.*"]));
+    assert_eq!(moved("other", "11.0").await, 201);
+    assert_eq!(moved("other", "10.0").await, 403);
+    let view = put(json!({"mutable_tags": []})).await;
+    assert_eq!(view["mutable_tags"], json!([]));
+    assert_eq!(moved("last", "11.0").await, 403);
+}
+
+#[tokio::test]
 async fn multi_arch_index_and_referrers() {
     let srv = common::start().await;
     let repo = repo_name("dock");
@@ -4927,6 +4993,12 @@ async fn admin_validates_docker_repositories() {
         400
     );
     assert_eq!(bad(json!({"name": format!("p{n}"), "kind": "proxy", "format": "docker", "remote_url": "https://ghcr.io", "immutable_tags": true})).await, 400);
+    assert_eq!(
+        bad(json!({"name": format!("nu{n}"), "kind": "hosted", "mutable_tags": ["10.*"]})).await,
+        400
+    );
+    assert_eq!(bad(json!({"name": format!("p{n}"), "kind": "proxy", "format": "docker", "remote_url": "https://ghcr.io", "mutable_tags": ["10.*"]})).await, 400);
+    assert_eq!(bad(json!({"name": format!("h{n}"), "kind": "hosted", "format": "docker", "immutable_tags": true, "mutable_tags": ["team/*"]})).await, 400);
     assert_eq!(bad(json!({"name": format!("h{n}"), "kind": "hosted", "format": "docker", "host": "no_dots"})).await, 400);
     assert_eq!(bad(json!({"name": format!("h{n}"), "kind": "hosted", "format": "docker", "allow_redeploy": true})).await, 400);
     assert_eq!(bad(json!({"name": format!("g{n}"), "kind": "group", "format": "docker", "writable_member": "does-not-exist"})).await, 400);
