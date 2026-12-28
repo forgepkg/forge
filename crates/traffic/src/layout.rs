@@ -216,6 +216,12 @@ impl Flusher {
     /// Add `drained` to its days, locating the client networks with `geo`,
     /// and write the files of the days that changed. A file that cannot be
     /// written is written with the next flush.
+    ///
+    /// While `settings` say off, `drained` is dropped and nothing is
+    /// written: requests counted before this instance learned that
+    /// recording was turned off, too. The days written before stay in
+    /// memory, since a day's file is written whole should recording be
+    /// turned on again.
     pub async fn flush(
         &mut self,
         drained: Drained,
@@ -223,6 +229,11 @@ impl Flusher {
         geo: &Geo,
         now: DateTime<Utc>,
     ) -> FlushReport {
+        let drained = if settings.enabled {
+            drained
+        } else {
+            Drained::default()
+        };
         if drained.overflowed > 0 {
             tracing::warn!(
                 requests = drained.overflowed,
@@ -279,7 +290,8 @@ impl Flusher {
         }
 
         let mut report = FlushReport::default();
-        for (start, day) in self.days.iter_mut().filter(|(_, d)| d.dirty) {
+        let changed = |day: &Day| settings.enabled && day.dirty;
+        for (start, day) in self.days.iter_mut().filter(|(_, d)| changed(d)) {
             let rows = day_rows(*start, day, geo);
             let key = day_key(*start, &self.instance);
             let written = match encode(&rows) {
@@ -474,6 +486,7 @@ mod tests {
         let settings = TrafficSettings::default();
         let geo = geo();
         let recorder = Recorder::new();
+        recorder.set_enabled(true);
         recorder.record(event("2026-10-30T14:00:10Z", "192.0.2.1", Some("npm")));
         recorder.record(event("2026-10-30T14:00:20Z", "192.0.2.1", Some("npm")));
         recorder.record(event("2026-10-30T14:01:20Z", "198.51.100.2", None));
@@ -532,6 +545,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nothing_is_written_while_recording_is_off() {
+        let objects = Arc::new(MemoryObjects::default());
+        let mut flusher = Flusher::new(objects.clone(), "a".into());
+        let on = TrafficSettings::default();
+        let off = TrafficSettings {
+            enabled: false,
+            ..TrafficSettings::default()
+        };
+        let recorder = Recorder::new();
+        recorder.set_enabled(true);
+        let key = "traffic/v1/days/2026-10-30/a.parquet";
+        recorder.record(event("2026-10-30T14:00:10Z", "192.0.2.1", Some("npm")));
+        let report = flusher
+            .flush(recorder.drain(), &on, &geo(), t("2026-10-30T14:01:02Z"))
+            .await;
+        assert_eq!(report.files, 1);
+
+        // Counted before this instance knew: turned off on another one.
+        recorder.record(event("2026-10-30T14:01:10Z", "192.0.2.2", Some("npm")));
+        let report = flusher
+            .flush(recorder.drain(), &off, &geo(), t("2026-10-30T14:02:02Z"))
+            .await;
+        assert_eq!(report, FlushReport::default());
+        assert_eq!(rows(&objects, key).await.len(), 1);
+
+        // Turned on again the same day: the file keeps what it held, and
+        // what was dropped does not come back.
+        recorder.record(event("2026-10-30T14:03:10Z", "192.0.2.3", Some("npm")));
+        flusher
+            .flush(recorder.drain(), &on, &geo(), t("2026-10-30T14:04:02Z"))
+            .await;
+        let mut networks: Vec<_> = rows(&objects, key)
+            .await
+            .into_iter()
+            .map(|r| r.network)
+            .collect();
+        networks.sort();
+        assert_eq!(networks, ["192.0.2.1", "192.0.2.3"]);
+    }
+
+    #[tokio::test]
     async fn without_addresses_rows_keep_the_country_alone() {
         let objects = Arc::new(MemoryObjects::default());
         let mut flusher = Flusher::new(objects.clone(), "a".into());
@@ -540,6 +594,7 @@ mod tests {
             ..TrafficSettings::default()
         };
         let recorder = Recorder::new();
+        recorder.set_enabled(true);
         recorder.record(event("2026-10-30T14:00:10Z", "192.0.2.1", Some("npm")));
         recorder.record(event("2026-10-30T14:00:20Z", "192.0.2.2", Some("npm")));
         let now = t("2026-10-30T14:02:00Z");
@@ -564,6 +619,7 @@ mod tests {
         let objects = Arc::new(MemoryObjects::default());
         let mut flusher = Flusher::new(objects.clone(), "a".into());
         let recorder = Recorder::new();
+        recorder.set_enabled(true);
         let ask = |area: Area, path: String| {
             recorder.record(Event {
                 outside: Outside {

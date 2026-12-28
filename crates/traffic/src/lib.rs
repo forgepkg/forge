@@ -110,7 +110,8 @@ impl Traffic {
             .clone()
     }
 
-    /// Write what was counted since the last flush.
+    /// Write what was counted since the last flush; drop it while
+    /// `settings` say off.
     pub async fn flush(
         &self,
         settings: &TrafficSettings,

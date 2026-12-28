@@ -877,6 +877,7 @@ mod tests {
             ),
         ] {
             let recorder = Recorder::new();
+            recorder.set_enabled(true);
             for e in events {
                 recorder.record(e);
             }

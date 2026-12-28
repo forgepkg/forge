@@ -101,10 +101,11 @@ impl Default for Recorder {
 }
 
 impl Recorder {
-    /// A recorder that counts until [`Self::set_enabled`] says otherwise.
+    /// A recorder that counts nothing until [`Self::set_enabled`] has it
+    /// count: the settings that say so are not read yet.
     pub fn new() -> Recorder {
         Recorder {
-            enabled: AtomicBool::new(true),
+            enabled: AtomicBool::new(false),
             overflowed: AtomicU64::new(0),
             pending: Mutex::default(),
         }
@@ -204,6 +205,7 @@ mod tests {
     #[test]
     fn requests_are_counted_by_day_repository_and_network() {
         let r = Recorder::new();
+        r.set_enabled(true);
         r.record(event(10, "192.0.2.1", Some("npm")));
         r.record(event(20, "192.0.2.1", Some("npm")));
         r.record(event(30, "192.0.2.1", None));
@@ -227,6 +229,7 @@ mod tests {
     #[test]
     fn requests_to_no_repository_are_counted_by_url_and_status() {
         let r = Recorder::new();
+        r.set_enabled(true);
         let login = |status| outside(Area::SignInPassword, "/auth/login", status);
         for asked in [login(200), login(401), login(200)] {
             r.record(Event {
@@ -246,6 +249,7 @@ mod tests {
     #[test]
     fn random_urls_leave_room_for_the_other_clients() {
         let r = Recorder::new();
+        r.set_enabled(true);
         for n in 0..MAX_PENDING_PATHS + 10 {
             r.record(Event {
                 outside: outside(Area::Ui, &format!("/{n}"), 200),
@@ -277,10 +281,15 @@ mod tests {
     }
 
     #[test]
-    fn switched_off_it_counts_nothing() {
+    fn it_counts_while_it_is_switched_on_alone() {
         let r = Recorder::new();
-        r.set_enabled(false);
         r.record(event(0, "192.0.2.1", None));
-        assert!(r.drain().counts.is_empty());
+        assert!(r.drain().counts.is_empty(), "not switched on yet");
+        r.set_enabled(true);
+        r.record(event(1, "192.0.2.1", None));
+        assert_eq!(r.drain().counts.len(), 1);
+        r.set_enabled(false);
+        r.record(event(2, "192.0.2.1", None));
+        assert!(r.drain().counts.is_empty(), "switched off");
     }
 }

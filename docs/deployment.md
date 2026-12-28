@@ -1653,7 +1653,10 @@ admin API's `/admin/settings/traffic`), for
 every instance at once. Each instance deletes the days past the retention,
 and the client addresses they hold, about once an hour, whichever instance
 wrote them. A longer retention keeps the addresses as long: to keep the
-counts for months, consider turning **Client addresses** off.
+counts for months, consider turning **Client addresses** off. Once recording
+is turned off, no instance writes anything more: one that had not learned of
+it yet drops what it counted since its last write. What was written before
+stays until it expires.
 
 - **Client addresses are personal data.** The address is the one Forge
   resolves for the login lockout: the socket peer, or the `X-Forwarded-For`
@@ -1669,7 +1672,8 @@ counts for months, consider turning **Client addresses** off.
   dropped before anything is written, and both columns stay empty.
 - **Accuracy.** Today fills in as the instances write it, once a minute. An
   instance that stops writes what it counted on a graceful shutdown; one
-  that is killed loses its last minute. Past 500,000 clients a day on one
+  that is killed loses its last minute. An instance counts from when it has
+  read these settings, right after it starts. Past 500,000 clients a day on one
   instance, new ones are counted together as `other`.
 
 The statistics are separate from the [OpenTelemetry metrics](#telemetry),
