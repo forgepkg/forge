@@ -706,13 +706,13 @@ impl RealmSnapshot {
 const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How long past its TTL [`RealmAuth::current_or_stale`] still serves a
-/// snapshot that cannot be rebuilt.
+/// snapshot with an enabled trusted-header realm that cannot be rebuilt, and
+/// one without such a realm before it tries to rebuild it first.
 ///
 /// Long enough for a database restart or failover, which take seconds to a
 /// few minutes, to pass unnoticed by the requests that carry no credentials.
-/// Short enough to bound what the snapshot may be wrong about: a realm
-/// disabled or deleted elsewhere still names accounts, and the headers of one
-/// created elsewhere are still taken for any others.
+/// Short enough to bound how long a realm disabled or deleted elsewhere
+/// still names accounts.
 const MAX_OVERDUE: Duration = Duration::from_secs(5 * 60);
 
 /// Per-instance snapshot cache over the `auth_realm` table.
@@ -725,7 +725,7 @@ const MAX_OVERDUE: Duration = Duration::from_secs(5 * 60);
 /// `refreshed()` rebuilds early for a credential issued under a realm
 /// configuration a peer already has and this instance does not yet.
 /// `current_or_stale()` serves a check every request makes without waiting
-/// on a rebuild, for a bounded time.
+/// on a rebuild, within the limits it documents.
 pub struct RealmAuth {
     pool: PgPool,
     cache: Cache,
@@ -811,8 +811,8 @@ impl RealmAuth {
         self
     }
 
-    /// Serve a snapshot that cannot be rebuilt for `max_overdue` past its TTL
-    /// instead of [`MAX_OVERDUE`] (a test does not wait that long).
+    /// Use `max_overdue` instead of [`MAX_OVERDUE`] (a test does not wait that
+    /// long).
     pub fn with_max_overdue(mut self, max_overdue: Duration) -> Self {
         self.max_overdue = max_overdue;
         self
@@ -835,12 +835,7 @@ impl RealmAuth {
                 return Ok(s.clone());
             }
         }
-        let failed_meanwhile = self
-            .last_failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some_and(|at| at > asked);
-        if failed_meanwhile {
+        if self.last_failure().is_some_and(|at| at > asked) {
             anyhow::bail!("the realm snapshot rebuild this request waited for failed");
         }
         let snap = match self.build().await {
@@ -864,34 +859,75 @@ impl RealmAuth {
     /// background, so that a slow or unreachable database does not hold up
     /// requests that carry no credentials at all.
     ///
-    /// Without a snapshot, or with one more than [`MAX_OVERDUE`] past its TTL,
-    /// it waits for a rebuild and fails with it, as [`Self::snapshot`] does:
-    /// nobody then knows which realms are enabled, nor whether any is.
+    /// Without a snapshot it waits for one and fails with the rebuild, as
+    /// [`Self::snapshot`] does: nobody then knows which realms are enabled,
+    /// nor whether any is. Past [`MAX_OVERDUE`] after its TTL, the one at hand
+    /// no longer serves unseen:
+    ///
+    /// * with an enabled trusted-header realm, it is as good as none;
+    /// * without one, it serves only once a rebuild failed, and then for as
+    ///   long as they fail: an outage does not refuse the requests of an
+    ///   installation without such a realm (#607). A realm enabled on another
+    ///   instance meanwhile is not known here until the table can be read, and
+    ///   its headers are ignored that long. After a recent failure the rebuild
+    ///   runs in the background, so that requests do not each wait for a
+    ///   connection.
     ///
     /// Only the trusted-header realms of the answer are current: a write to
     /// another realm may have been made here since ([`Self::written`]).
     pub async fn current_or_stale(self: &Arc<Self>) -> anyhow::Result<Arc<RealmSnapshot>> {
-        let held = self
-            .latest
+        let Some(held) = self.at_hand() else {
+            return self.snapshot().await;
+        };
+        let age = held.built_at.elapsed();
+        if age < self.ttl {
+            return Ok(held);
+        }
+        let failed_recently = self
+            .last_failure()
+            .is_some_and(|at| at.elapsed() < self.max_overdue);
+        if age < self.ttl + self.max_overdue || (failed_recently && !held.enables_trusted_header())
+        {
+            self.rebuild_in_background();
+            return Ok(held);
+        }
+        match self.snapshot().await {
+            Ok(snap) => Ok(snap),
+            // Asked again: a trusted-header realm may have been written here
+            // during the wait, which voids what `held` knew.
+            Err(e) => self
+                .at_hand()
+                .filter(|s| !s.enables_trusted_header())
+                .ok_or(e),
+        }
+    }
+
+    /// Start a rebuild, unless one started here still runs.
+    fn rebuild_in_background(self: &Arc<Self>) {
+        if self.rebuilding.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let realms = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = realms.snapshot().await {
+                tracing::error!(error = %e, "realm snapshot rebuild failed; the previous one stays in use for now");
+            }
+            realms.rebuilding.store(false, Ordering::Release);
+        });
+    }
+
+    fn at_hand(&self) -> Option<Arc<RealmSnapshot>> {
+        self.latest
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        match held {
-            Some(snap) if snap.built_at.elapsed() < self.ttl => Ok(snap),
-            Some(stale) if stale.built_at.elapsed() < self.ttl + self.max_overdue => {
-                if !self.rebuilding.swap(true, Ordering::AcqRel) {
-                    let realms = self.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = realms.snapshot().await {
-                            tracing::error!(error = %e, "realm snapshot rebuild failed; the previous one stays in use for a limited time");
-                        }
-                        realms.rebuilding.store(false, Ordering::Release);
-                    });
-                }
-                Ok(stale)
-            }
-            _ => self.snapshot().await,
-        }
+            .clone()
+    }
+
+    fn last_failure(&self) -> Option<Instant> {
+        *self
+            .last_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn keep_latest(&self, snap: &Arc<RealmSnapshot>) {

@@ -863,42 +863,104 @@ async fn past_its_ttl_the_snapshot_at_hand_serves_while_the_database_is_gone() {
     );
 }
 
-/// The snapshot at hand serves for a bounded time (#607). Past it nobody
-/// knows the enabled realms, so every request is refused, one without a
-/// realm's headers included: they may be those of a realm this instance has
-/// not seen.
+/// A snapshot with a trusted-header realm serves for a bounded time (#607).
+/// Past it the realm may be gone, so every request is refused, one without
+/// its headers included.
 #[tokio::test]
-async fn an_overdue_snapshot_stops_serving() {
+async fn an_overdue_snapshot_with_a_realm_stops_serving() {
     use forge_core::auth::token::SourceOutcome;
 
-    for with_realm in [false, true] {
-        let pool = common::fresh_pool().await;
-        if with_realm {
-            insert_trusted_header_realm(&pool).await;
-        }
-        let realms = realm_auth(&pool, OVERDUE).await;
-        realms.snapshot().await.expect("built");
-        pool.close().await;
+    let pool = common::fresh_pool().await;
+    insert_trusted_header_realm(&pool).await;
+    let realms = realm_auth(&pool, OVERDUE).await;
+    realms.snapshot().await.expect("built");
+    pool.close().await;
 
-        tokio::time::sleep(DUE).await;
+    tokio::time::sleep(DUE).await;
+    assert!(matches!(
+        resolve(&realms, &pool, &[]).await,
+        SourceOutcome::NoCredentials
+    ));
+    tokio::time::sleep(OVERDUE).await;
+    for headers in [&[], HANA] {
         assert!(
             matches!(
-                resolve(&realms, &pool, &[]).await,
-                SourceOutcome::NoCredentials
+                resolve(&realms, &pool, headers).await,
+                SourceOutcome::Unavailable
             ),
-            "served meanwhile (with a realm: {with_realm})"
+            "{headers:?}"
         );
-        tokio::time::sleep(OVERDUE).await;
-        for headers in [&[], HANA] {
-            assert!(
-                matches!(
-                    resolve(&realms, &pool, headers).await,
-                    SourceOutcome::Unavailable
-                ),
-                "refused past the bound (with a realm: {with_realm}, headers: {headers:?})"
-            );
-        }
     }
+}
+
+/// Without a trusted-header realm an outage refuses nobody, however long it
+/// lasts, and the requests do not each wait for a connection. The realms
+/// count again once they can be read (#607).
+#[tokio::test]
+async fn without_a_realm_a_long_outage_refuses_nobody_and_keeps_nobody_waiting() {
+    use forge_core::auth::token::SourceOutcome;
+    use std::time::{Duration, Instant};
+
+    let db = common::fresh_pool().await;
+    // One connection, which the test takes: a rebuild waits a second for it.
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(1))
+        .connect_with((*db.connect_options()).clone())
+        .await
+        .unwrap();
+    let realms = realm_auth(&pool, OVERDUE).await;
+    realms.snapshot().await.expect("built");
+    let taken = pool.acquire().await.unwrap();
+
+    // Idle until past the bound: the first request tries the rebuild, and is
+    // served once that failed.
+    tokio::time::sleep(DUE + OVERDUE).await;
+    assert!(matches!(
+        resolve(&realms, &pool, &[]).await,
+        SourceOutcome::NoCredentials
+    ));
+    // The next ones, for longer than the bound again, do not wait.
+    let outage = Instant::now();
+    while outage.elapsed() < OVERDUE + DUE {
+        let asked = Instant::now();
+        assert!(matches!(
+            resolve(&realms, &pool, &[]).await,
+            SourceOutcome::NoCredentials
+        ));
+        assert!(asked.elapsed() < Duration::from_millis(500), "waited");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Enabled elsewhere meanwhile: known soon after the database is back.
+    insert_trusted_header_realm(&db).await;
+    drop(taken);
+    let back = Instant::now();
+    while !matches!(
+        resolve(&realms, &pool, HANA).await,
+        SourceOutcome::Authenticated(_)
+    ) {
+        assert!(back.elapsed() < Duration::from_secs(10), "never known");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// An instance that served no request past the bound reads the realms before
+/// it answers: one enabled elsewhere meanwhile counts at once (#607).
+#[tokio::test]
+async fn an_idle_instance_knows_a_realm_enabled_elsewhere_at_once() {
+    use forge_core::auth::token::SourceOutcome;
+
+    let pool = common::fresh_pool().await;
+    let realms = realm_auth(&pool, OVERDUE).await;
+    let built = realms.snapshot().await.expect("built");
+    assert!(built.trusted_header.is_empty());
+    insert_trusted_header_realm(&pool).await;
+    tokio::time::sleep(DUE + OVERDUE).await;
+    assert!(matches!(
+        resolve(&realms, &pool, HANA).await,
+        SourceOutcome::Authenticated(_)
+    ));
 }
 
 /// A realm another instance disabled stops naming accounts at the bound, also
@@ -942,33 +1004,26 @@ async fn a_realm_disabled_elsewhere_names_nobody_past_the_bound() {
 }
 
 /// Which writes leave the knowledge that no trusted-header realm is enabled
-/// in force, and for how long (#607).
+/// in force (#607).
 #[tokio::test]
 async fn a_write_keeps_only_a_snapshot_it_leaves_right_about_the_realms() {
     use forge_core::auth::token::SourceOutcome;
 
-    // No realm, and a write to one of another kind: still none, but the
-    // write does not make that any newer.
+    // No realm, and a write to one of another kind: still none.
     let pool = common::fresh_pool().await;
     let local = forge_db::auth_realm_dao::list_realms(&pool)
         .await
         .unwrap()
         .remove(0);
-    let realms = realm_auth(&pool, OVERDUE).await;
+    let realms = realm_auth(&pool, LONG).await;
     realms.snapshot().await.expect("built");
     pool.close().await;
-    tokio::time::sleep(DUE).await;
     realms.written(&local).await;
     realms.reordered().await;
     assert!(realms.snapshot().await.is_err(), "logins read the realms");
     assert!(matches!(
         resolve(&realms, &pool, &[]).await,
         SourceOutcome::NoCredentials
-    ));
-    tokio::time::sleep(OVERDUE).await;
-    assert!(matches!(
-        resolve(&realms, &pool, &[]).await,
-        SourceOutcome::Unavailable
     ));
 
     // A trusted-header realm written here: what was known before is void.
