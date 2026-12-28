@@ -101,6 +101,11 @@ export interface BrowseResult {
   total: number
   /** The requested page. */
   items: BrowseItem[]
+  /**
+   * A group's members that could not be searched, by name (only those the
+   * user may read): their packages are missing here. Absent when all answered.
+   */
+  failed?: string[]
 }
 
 /** Proxy package-delay status of a version on the detail view. */
@@ -177,7 +182,11 @@ export interface PackageDetail {
   id: string
   original_id: string
   versions: DetailVersion[]
-  /** Dependency groups keyed by normalized version string. */
+  /**
+   * Dependency groups keyed by normalized version string: an empty list for a
+   * version without dependencies, no entry for one whose metadata Forge does
+   * not hold ({@link unknownDependencies}).
+   */
   dependency_groups_by_version: Record<string, DetailDependencyGroup[]>
   /** The package's tags (npm's dist-tags), tag → version; absent when none. */
   tags?: Record<string, string>
@@ -204,6 +213,12 @@ export interface PackageDetail {
    * again shortly shows what it found.
    */
   refreshing?: boolean
+  /**
+   * The proxies whose upstream did not answer for the package within the last
+   * minute, by name: the page shows what Forge had cached of them. A refresh
+   * that failed so still answers with the page. Absent when none failed.
+   */
+  upstream_failed?: string[]
 }
 
 /**
@@ -213,6 +228,18 @@ export interface PackageDetail {
  */
 export function showsCache(kind: string | undefined): boolean {
   return kind === 'proxy' || kind === 'group'
+}
+
+/**
+ * How many of a package's versions Forge lists without knowing their
+ * dependencies: a proxy's whose metadata it has not cached. A version still
+ * inside the package delay is not counted, its metadata is not looked for.
+ */
+export function unknownDependencies(pkg: PackageDetail): number {
+  return pkg.versions.filter(
+    (v) =>
+      v.delay_status !== 'delayed_until' && !(v.version in pkg.dependency_groups_by_version),
+  ).length
 }
 
 /** Search parameters for the browse list (mirrors `BrowseQuery`). */

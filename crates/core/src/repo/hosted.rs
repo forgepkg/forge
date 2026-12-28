@@ -117,7 +117,11 @@ impl HostedRepo {
         if enrich {
             self.enrich_hits(repo_id, &mut hits).await?;
         }
-        Ok(SearchResult { total_hits, hits })
+        Ok(SearchResult {
+            total_hits,
+            hits,
+            failed_members: Vec::new(),
+        })
     }
 
     /// The ids (stored, lowercase) of every package a search for `params`

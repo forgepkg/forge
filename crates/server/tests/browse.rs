@@ -901,6 +901,9 @@ struct Upstream {
     packages: Mutex<HashMap<String, Vec<String>>>,
     requests: Mutex<Vec<String>>,
     open: tokio::sync::watch::Sender<bool>,
+    /// The status every version listing and registration answers instead,
+    /// while it is not 0 ([`Self::fail_with`]).
+    failing: std::sync::atomic::AtomicU16,
 }
 
 impl Upstream {
@@ -913,6 +916,7 @@ impl Upstream {
             packages: Mutex::new(HashMap::new()),
             requests: Mutex::new(Vec::new()),
             open: tokio::sync::watch::channel(true).0,
+            failing: Default::default(),
         });
         for (id, version) in packages {
             upstream.publish(id, version);
@@ -951,6 +955,19 @@ impl Upstream {
     /// Hold every request until [`Self::open`] (`false`), or let them through.
     fn set_open(&self, open: bool) {
         self.open.send_replace(open);
+    }
+
+    /// Answer listings and registrations with `status`, or as usual (`None`).
+    fn fail_with(&self, status: Option<StatusCode>) {
+        self.failing.store(
+            status.map_or(0, |s| s.as_u16()),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+
+    fn failure(&self) -> Option<Response> {
+        let status = self.failing.load(std::sync::atomic::Ordering::SeqCst);
+        StatusCode::from_u16(status).ok().map(|s| s.into_response())
     }
 
     /// Every request so far.
@@ -1008,6 +1025,9 @@ async fn upstream_index(State(up): State<Arc<Upstream>>) -> Json<Value> {
 
 async fn upstream_versions(State(up): State<Arc<Upstream>>, Path(id): Path<String>) -> Response {
     up.record(format!("/flat/{id}/index.json")).await;
+    if let Some(failure) = up.failure() {
+        return failure;
+    }
     match up.package(&id) {
         Some((_, versions)) => Json(json!({"versions": versions})).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
@@ -1019,6 +1039,9 @@ async fn upstream_registration(
     Path(id): Path<String>,
 ) -> Response {
     up.record(format!("/registration/{id}/index.json")).await;
+    if let Some(failure) = up.failure() {
+        return failure;
+    }
     let Some((original, versions)) = up.package(&id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -1478,4 +1501,205 @@ async fn a_group_package_page_reads_its_proxy_members_from_the_cache() {
     assert_eq!(status, 200, "{detail}");
     assert_eq!(versions_of(&detail), ["1.0.0"]);
     assert!(upstream.requests_for("later.lib") > 0);
+}
+
+/// Create group `name` over `members`, the first with the highest priority.
+async fn create_group(srv: &common::TestServer, name: &str, members: &[&str]) {
+    let (u, p) = srv.admin_basic();
+    let resp = srv
+        .client()
+        .post(format!("{}/admin/repositories", srv.base_url))
+        .basic_auth(&u, Some(&p))
+        .json(&json!({"name": name, "kind": "group"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201, "create group {name}");
+    for (i, member) in members.iter().enumerate() {
+        let resp = srv
+            .client()
+            .post(format!(
+                "{}/admin/repositories/{name}/members",
+                srv.base_url
+            ))
+            .basic_auth(&u, Some(&p))
+            .json(&json!({"member": member, "priority": 100 - i}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201, "add {member} to {name}");
+    }
+}
+
+/// Make what `proxy` cached stale.
+async fn invalidate(srv: &common::TestServer, proxy: &str) {
+    let (status, _) = admin_send(
+        srv,
+        reqwest::Method::POST,
+        &format!("/admin/repositories/{proxy}/proxy-cache/invalidate"),
+    )
+    .await;
+    assert_eq!(status, 200);
+}
+
+/// A refresh that the upstream does not answer is no success (#838): the
+/// page is what Forge had cached, and names the proxy whose upstream failed,
+/// on the refresh, on the next looks (whose refresh in the background fails
+/// too) and through a group; whether it is down (503) or refuses the proxy
+/// (401). An upstream that answers again clears it.
+#[tokio::test]
+async fn a_failed_refresh_names_the_proxy_whose_upstream_failed() {
+    for failure in [StatusCode::SERVICE_UNAVAILABLE, StatusCode::UNAUTHORIZED] {
+        let srv = common::start().await;
+        let upstream = Upstream::start(&[("Kept.Lib", "1.0.0")]).await;
+        let suffix = common::unique();
+        let (proxy, group) = (format!("ufp{suffix}"), format!("ufg{suffix}"));
+        create_proxy(&srv, &proxy, &upstream).await;
+        create_group(&srv, &group, &[&proxy]).await;
+        let page = format!("/browse/packages/{proxy}/kept.lib");
+        let refresh = format!("{page}/refresh");
+        let group_page = format!("/browse/packages/{group}/kept.lib");
+        let (status, detail) = admin_send(&srv, reqwest::Method::POST, &refresh).await;
+        assert_eq!(status, 200, "{detail}");
+        assert!(detail.get("upstream_failed").is_none(), "{detail}");
+
+        upstream.fail_with(Some(failure));
+        invalidate(&srv, &proxy).await;
+        let (status, detail) = admin_send(&srv, reqwest::Method::POST, &refresh).await;
+        assert_eq!(status, 200, "{failure}: {detail}");
+        assert_eq!(versions_of(&detail), ["1.0.0"]);
+        assert_eq!(detail["upstream_failed"], json!([proxy]), "{failure}");
+        for page in [&page, &group_page] {
+            let (status, detail) = admin_send(&srv, reqwest::Method::GET, page).await;
+            assert_eq!(status, 200, "{detail}");
+            assert_eq!(versions_of(&detail), ["1.0.0"]);
+            assert_eq!(
+                detail["upstream_failed"],
+                json!([proxy]),
+                "{failure} {page}"
+            );
+        }
+
+        upstream.fail_with(None);
+        upstream.publish("Kept.Lib", "2.0.0");
+        invalidate(&srv, &proxy).await;
+        let (_, detail) = admin_send(&srv, reqwest::Method::POST, &refresh).await;
+        assert_eq!(versions_of(&detail), ["1.0.0", "2.0.0"], "{detail}");
+        assert!(detail.get("upstream_failed").is_none(), "{detail}");
+    }
+}
+
+/// A version Forge knows by the upstream's listing alone has no dependency
+/// entry on the page: its dependencies are unknown, not none (#838). Once a
+/// refresh fetched its metadata, it has.
+#[tokio::test]
+async fn a_version_without_cached_metadata_has_no_dependency_entry() {
+    let srv = common::start().await;
+    let upstream = Upstream::start(&[("Listed.Lib", "1.0.0")]).await;
+    let proxy = format!("nometa{}", common::unique());
+    create_proxy(&srv, &proxy, &upstream).await;
+    let (status, _) = admin_send(
+        &srv,
+        reqwest::Method::GET,
+        &format!("/repository/{proxy}/flat/listed.lib/index.json"),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let page = format!("/browse/packages/{proxy}/listed.lib");
+    let (_, detail) = admin_send(&srv, reqwest::Method::GET, &page).await;
+    assert_eq!(versions_of(&detail), ["1.0.0"]);
+    assert_eq!(
+        detail["dependency_groups_by_version"],
+        json!({}),
+        "{detail}"
+    );
+
+    invalidate(&srv, &proxy).await;
+    let (_, detail) = admin_send(&srv, reqwest::Method::POST, &format!("{page}/refresh")).await;
+    assert_eq!(dependencies_of(&detail, "1.0.0"), ["Dep.Lib"], "{detail}");
+}
+
+/// A search that could not search everything says so (#838): a group names
+/// the member that failed (here an offline hosted one), next to what the
+/// others have.
+#[tokio::test]
+async fn a_group_search_names_the_members_that_failed() {
+    let srv = common::start().await;
+    let (u, p) = srv.admin_basic();
+    let suffix = common::unique();
+    let (up, down) = (format!("gsu{suffix}"), format!("gsd{suffix}"));
+    let group = format!("gsg{suffix}");
+    publish_one(&srv, &up, "Up.Lib", "1.0.0", false).await;
+    publish_one(&srv, &down, "Down.Lib", "1.0.0", false).await;
+    create_group(&srv, &group, &[&up, &down]).await;
+
+    let search = format!("/browse/packages?repo={group}");
+    let (status, body) = admin_send(&srv, reqwest::Method::GET, &search).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["total"], 2, "{body}");
+    assert!(body.get("failed").is_none(), "{body}");
+
+    let resp = srv
+        .client()
+        .put(format!("{}/admin/repositories/{down}", srv.base_url))
+        .basic_auth(&u, Some(&p))
+        .json(&json!({"online": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let (status, body) = admin_send(&srv, reqwest::Method::GET, &search).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["total"], 1, "{body}");
+    assert_eq!(body["items"][0]["id"], "up.lib");
+    assert_eq!(body["failed"], json!([down]), "{body}");
+
+    // A caller who may read the group and its other member alone is not
+    // told of this one.
+    let reader = srv.caller().await;
+    srv.grant_role(
+        reader.id,
+        &[(group.as_str(), "read", None), (up.as_str(), "read", None)],
+    )
+    .await;
+    let body: Value = reader
+        .apply(srv.client().get(format!("{}{search}", srv.base_url)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["total"], 1, "{body}");
+    assert!(body.get("failed").is_none(), "{body}");
+}
+
+/// Searching one repository the caller may not read, or that there is none
+/// of, is an error and no empty list (#838), as its package pages are: the
+/// same one for both, except to an administrator.
+#[tokio::test]
+async fn a_search_of_an_unreadable_repository_is_no_empty_list() {
+    let srv = common::start().await;
+    let repo = format!("hid{}", common::unique());
+    publish_one(&srv, &repo, "Hidden.Lib", "1.0.0", false).await;
+    let stranger = srv.caller().await;
+    for name in [repo.as_str(), "no-such-repository"] {
+        let resp = stranger
+            .apply(
+                srv.client()
+                    .get(format!("{}/browse/packages?repo={name}", srv.base_url)),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403, "{name}");
+    }
+    let (status, _) = admin_send(
+        &srv,
+        reqwest::Method::GET,
+        "/browse/packages?repo=no-such-repository",
+    )
+    .await;
+    assert_eq!(status, 404);
 }

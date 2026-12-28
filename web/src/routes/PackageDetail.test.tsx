@@ -577,6 +577,62 @@ describe('PackageDetail', () => {
     expect(refresh).toHaveBeenCalledTimes(2)
   })
 
+  it('says when a refresh found the upstream failing, instead of claiming success', async () => {
+    const refresh = vi.fn(() => jsonResponse({ ...proxyDetail, upstream_failed: ['proxy'] }))
+    mockApi(() => jsonResponse(proxyDetail), {
+      repos: [{ name: 'proxy', format: 'nuget', kind: 'proxy' }],
+      refresh,
+    })
+
+    await renderDetail('/packages/proxy/newtonsoft.json')
+    await userEvent.click(await screen.findByRole('button', { name: 'Refresh from upstream' }))
+
+    const alert = await screen.findByRole('alert')
+    expect(within(alert).getByText('The upstream did not answer')).toBeInTheDocument()
+    expect(alert).toHaveTextContent('The page shows what Forge has cached')
+    expect(screen.queryByText(/^Refreshed /)).toBeNull()
+  })
+
+  it("names the members whose upstream failed on a group's page", async () => {
+    mockApi(
+      () =>
+        jsonResponse({ ...proxyDetail, repo_kind: 'group', upstream_failed: ['npmjs', 'mirror'] }),
+      { repos: [{ name: 'proxy', format: 'nuget', kind: 'group' }] },
+    )
+
+    await renderDetail('/packages/proxy/newtonsoft.json')
+
+    expect(
+      await screen.findByText('The upstream of npmjs, mirror did not answer'),
+    ).toBeInTheDocument()
+  })
+
+  it('says that uncached dependencies and README are unknown, not absent', async () => {
+    mockApi(
+      () => jsonResponse({ ...proxyDetail, dependency_groups_by_version: {}, readme: undefined }),
+      { repos: [{ name: 'proxy', format: 'npm', kind: 'proxy' }] },
+    )
+
+    await renderDetail('/packages/proxy/newtonsoft.json')
+
+    expect(await screen.findByText(/their dependencies are unknown/)).toBeInTheDocument()
+    expect(
+      screen.getByText('Forge has cached no README of the latest version.'),
+    ).toBeInTheDocument()
+  })
+
+  it('answers a 404 at once, without retrying', async () => {
+    mockApi(() => new Response('package not found', { status: 404 }))
+
+    // The app's query client, so its retry policy applies.
+    await renderDetail('/packages/nuget/missing', makeQueryClient())
+
+    expect(await screen.findByText('Package not found')).toBeInTheDocument()
+    expect(
+      fetchMock.mock.calls.filter(([input]) => String(input).includes('/browse/packages/')),
+    ).toHaveLength(1)
+  })
+
   it('offers no refresh on a hosted repository, nor on an offline proxy', async () => {
     mockApi(() => new Response('package not found', { status: 404 }), {
       repos: [{ name: 'proxy', format: 'nuget', kind: 'proxy', online: false }],

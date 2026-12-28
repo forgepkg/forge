@@ -455,6 +455,11 @@ pub struct SearchResult {
     pub total_hits: usize,
     /// The page of hits after applying `skip`/`take`.
     pub hits: Vec<SearchHit>,
+    /// A group's members whose search failed, by name: the hits are the
+    /// other members' alone, and packages may be missing. Only members the
+    /// caller may read are searched, and so named. Empty for a hosted
+    /// repository and a proxy.
+    pub failed_members: Vec<String>,
 }
 
 /// Parameters for a search query (already-parsed query string values).
@@ -668,10 +673,12 @@ pub trait RepoReadOps: Send + Sync {
             return Ok(SearchResult {
                 total_hits: 0,
                 hits: Vec::new(),
+                failed_members: Vec::new(),
             });
         }
 
         let mut allowed = Vec::new();
+        let mut failed_members = Vec::new();
         let mut offset = 0usize;
         loop {
             let mut page_params = params.clone();
@@ -679,6 +686,11 @@ pub trait RepoReadOps: Send + Sync {
             page_params.take = SearchParams::MAX_TAKE;
             let page = self.search(repo, &page_params).await?;
             let returned = page.hits.len();
+            for member in page.failed_members {
+                if !failed_members.contains(&member) {
+                    failed_members.push(member);
+                }
+            }
             allowed.extend(
                 page.hits
                     .into_iter()
@@ -697,7 +709,11 @@ pub trait RepoReadOps: Send + Sync {
             .skip(params.skip.min(total_hits))
             .take(params.effective_take())
             .collect();
-        Ok(SearchResult { total_hits, hits })
+        Ok(SearchResult {
+            total_hits,
+            hits,
+            failed_members,
+        })
     }
 
     /// [`Self::search_with_package_filter`] without the per-hit enrichment:

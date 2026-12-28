@@ -247,6 +247,11 @@ pub struct BrowseResult {
     pub total: usize,
     /// The requested page.
     pub items: Vec<BrowseItem>,
+    /// What could not be searched, by name: a group's members (those the
+    /// caller may read), or, in a merged search, repositories. Its packages
+    /// are missing from `items` and `total`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<String>,
 }
 
 /// `GET /browse/packages` — cross-repository search.
@@ -261,6 +266,11 @@ pub struct BrowseResult {
 /// A merged page needs every repository's first `skip + take` hits, so the
 /// merge is exact while that window stays within
 /// [`SearchParams::MAX_TAKE`]; pass `repo` to page deeper.
+///
+/// A failure is never an empty list (#838): a search of one repository
+/// answers its error, also when the caller may not read the repository or
+/// there is none (as [`package_detail`] does), and a merged search or a
+/// group's names in `failed` what it had to leave out.
 pub async fn search_packages(
     State(state): State<AppState>,
     Query(query): Query<BrowseQuery>,
@@ -301,6 +311,9 @@ pub async fn search_packages(
         return offline_response();
     }
     readable.retain(|r| !offline_serves_nothing(r));
+    if query.repo.is_some() && readable.is_empty() {
+        return no_such_repository(&state, &principal).await;
+    }
 
     // A single repository pages in its backend, whose order (by lowered id)
     // is the browse order. A merge asks each repository for the window it
@@ -317,15 +330,25 @@ pub async fn search_packages(
 
     let mut total = 0usize;
     let mut all: Vec<BrowseItem> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
     for repo in readable {
-        // A misconfigured repo (e.g. nested group, or a format that is not
-        // installed) is skipped, not fatal.
-        let Ok(format) = state.formats.for_repository(repo) else {
-            continue;
+        // A merged search goes on without a repository that cannot be read
+        // (a format that is not installed, say), and names it.
+        let opened = match state.formats.for_repository(repo) {
+            Ok(format) => state
+                .read_ops_for(repo, principal.clone())
+                .await
+                .map(|ops| (format, ops)),
+            Err(e) => Err(e),
         };
-        let ops = match state.read_ops_for(repo, principal.clone()).await {
-            Ok(o) => o,
-            Err(_) => continue,
+        let (format, ops) = match opened {
+            Ok(opened) => opened,
+            Err(e) if query.repo.is_some() => return read_err(e),
+            Err(e) => {
+                tracing::warn!(repo = %repo.name, error = %e, "browse: a repository could not be searched");
+                failed.push(repo.name.clone());
+                continue;
+            }
         };
         let params = SearchParams {
             q: query.q.clone(),
@@ -342,6 +365,11 @@ pub async fn search_packages(
         match ops.search(&repo.name, &params).await {
             Ok(result) => {
                 total = total.saturating_add(result.total_hits);
+                for member in result.failed_members {
+                    if !failed.contains(&member) {
+                        failed.push(member);
+                    }
+                }
                 for hit in result.hits {
                     all.push(BrowseItem {
                         repo: repo.name.clone(),
@@ -353,9 +381,11 @@ pub async fn search_packages(
                     });
                 }
             }
-            // Skip a repo whose backend read failed (e.g. an offline proxy with
-            // no cached index) rather than failing the whole browse.
-            Err(_) => continue,
+            Err(e) if query.repo.is_some() => return read_err(e),
+            Err(e) => {
+                tracing::warn!(repo = %repo.name, error = %e, "browse: a repository could not be searched");
+                failed.push(repo.name.clone());
+            }
         }
     }
 
@@ -369,7 +399,12 @@ pub async fn search_packages(
     } else {
         all
     };
-    Json(BrowseResult { total, items }).into_response()
+    Json(BrowseResult {
+        total,
+        items,
+        failed,
+    })
+    .into_response()
 }
 
 /// Delay status of a proxy version on the detail view.
@@ -434,7 +469,9 @@ pub struct PackageDetail {
     pub id: String,
     pub original_id: String,
     pub versions: Vec<DetailVersion>,
-    /// Dependency groups keyed by normalized version string.
+    /// Dependency groups keyed by normalized version string. A version
+    /// without dependencies has an empty list; one whose metadata Forge does
+    /// not hold (a proxy's that was only listed by the upstream) is absent.
     pub dependency_groups_by_version:
         std::collections::BTreeMap<String, Vec<DetailDependencyGroup>>,
     /// The package's tags (npm's dist-tags), tag → version.
@@ -467,6 +504,23 @@ pub struct PackageDetail {
     /// it found.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub refreshing: bool,
+    /// The proxies (this one, or a group's that serve the package) whose
+    /// upstream failed to answer for the package within the last minute, by
+    /// name: what is shown of them is what Forge had cached before. A refresh
+    /// that found the upstream unreachable says so here, not with an error.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub upstream_failed: Vec<String>,
+}
+
+/// The answer for a repository there is none of, or that holds something else
+/// than packages: that of one the caller may not read (no name enumeration),
+/// except to a global admin.
+async fn no_such_repository(state: &AppState, principal: &Principal) -> Response {
+    if state.authz.is_global_admin(principal).await {
+        (StatusCode::NOT_FOUND, "repository not found").into_response()
+    } else {
+        (StatusCode::FORBIDDEN, "forbidden").into_response()
+    }
 }
 
 /// The package a detail or refresh request names, once the caller may read
@@ -485,12 +539,7 @@ async fn package_target(
         // An images (Docker) repository holds images (`/browse/images`) and
         // a files (raw) one files (its listings), not packages.
         Ok(Some(r)) if state.storage(&r.format) == Storage::Packages => r,
-        // An unknown name answers like an unreadable repository (no name
-        // enumeration), except to a global admin.
-        Ok(_) if state.authz.is_global_admin(principal).await => {
-            return Err((StatusCode::NOT_FOUND, "repository not found").into_response());
-        }
-        Ok(_) => return Err((StatusCode::FORBIDDEN, "forbidden").into_response()),
+        Ok(_) => return Err(no_such_repository(state, principal).await),
         Err(e) => return Err(db_error(e)),
     };
 
@@ -540,19 +589,13 @@ pub async fn package_detail(
         Err(response) => return response,
     };
     let listing = listing_of(&state, &repo, &format, &principal, &lower).await;
+    let age = listing.age();
     let refreshing =
         state
             .browse_refreshes
             .start(&state, listing.due, &listing.holding, &principal, &lower);
     cached_detail(
-        &state,
-        &repo,
-        &format,
-        principal,
-        &id,
-        &lower,
-        listing.cached_at,
-        refreshing,
+        &state, &repo, &format, principal, &id, &lower, age, refreshing,
     )
     .await
 }
@@ -585,7 +628,7 @@ pub async fn refresh_package(
         principal,
         &id,
         &lower,
-        listing.cached_at,
+        listing.age(),
         false,
     )
     .await
@@ -601,7 +644,10 @@ async fn cached_detail(
     principal: Principal,
     id: &str,
     lower: &str,
-    cached_at: Option<DateTime<Utc>>,
+    ListingAge {
+        cached_at,
+        upstream_failed,
+    }: ListingAge,
     refreshing: bool,
 ) -> Response {
     let ops = match state.cached_read_ops_for(repo, principal).await {
@@ -669,6 +715,11 @@ async fn cached_detail(
             .filter(|m| !m.is_empty());
         if let Some(message) = entry.deprecation.as_deref().or(upstream_deprecation) {
             deprecated.insert(entry.version.clone(), message.to_string());
+        }
+        // Nothing is known of the version but that the upstream lists it:
+        // left out, not shown as one without dependencies.
+        if entry.manifest_summary.is_none() && entry.nuspec_bytes.is_none() {
+            continue;
         }
         let groups = forge_format_nuget::nuspec::summary_of(
             entry.manifest_summary.as_ref(),
@@ -797,6 +848,7 @@ async fn cached_detail(
             .map(|g| g.applied),
         cached_at,
         refreshing,
+        upstream_failed,
     })
     .into_response()
 }
@@ -874,6 +926,24 @@ struct Listing {
     /// under way on one of them is one of the page's, also once it stored
     /// the listing and the proxy is no longer due.
     holding: Vec<i64>,
+    /// The names of those `due` whose upstream failed to list the package
+    /// within the last minute ([`ProxyRepo::listing_failed`]).
+    failed: Vec<String>,
+}
+
+impl Listing {
+    fn age(&self) -> ListingAge {
+        ListingAge {
+            cached_at: self.cached_at,
+            upstream_failed: self.failed.clone(),
+        }
+    }
+}
+
+/// What a package page says of its [`Listing`].
+struct ListingAge {
+    cached_at: Option<DateTime<Utc>>,
+    upstream_failed: Vec<String>,
 }
 
 /// The [`Listing`] of package `lower` of `repo`: a proxy's own, a group's
@@ -934,6 +1004,13 @@ async fn listing_of(
             .listed_at
             .is_none_or(|at| at + ProxyRepo::metadata_ttl(&proxy) <= now || at < proxy.updated_at);
         if due && proxy.online {
+            if state
+                .proxy_repo(format.clone())
+                .listing_failed(&proxy, lower)
+                .await
+            {
+                listing.failed.push(proxy.name.clone());
+            }
             listing.due.push(proxy);
         }
     }

@@ -1196,6 +1196,7 @@ impl RepoReadOps for FakeProxy {
         }
         let versions = self.entries();
         Ok(forge_core::repo::SearchResult {
+            failed_members: Vec::new(),
             total_hits: 1,
             hits: vec![forge_core::repo::SearchHit {
                 original_id: "Sample".into(),
@@ -2542,6 +2543,7 @@ impl RepoReadOps for RankedUpstream {
             .filter(|(take, _)| params.take > *take)
         {
             return Ok(forge_core::repo::SearchResult {
+                failed_members: Vec::new(),
                 total_hits: cached.len(),
                 hits: cached
                     .iter()
@@ -2575,6 +2577,7 @@ impl RepoReadOps for RankedUpstream {
             })
             .collect();
         Ok(forge_core::repo::SearchResult {
+            failed_members: Vec::new(),
             total_hits: self.total - (returned.len() - hits.len()),
             hits,
         })
@@ -3537,6 +3540,7 @@ impl RepoReadOps for PassThrough {
     ) -> Result<forge_core::repo::SearchResult, RepoError> {
         self.takes.lock().unwrap().push(params.take);
         Ok(forge_core::repo::SearchResult {
+            failed_members: Vec::new(),
             total_hits: self.hits.len(),
             hits: self
                 .hits
