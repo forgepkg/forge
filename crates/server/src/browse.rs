@@ -13,8 +13,7 @@
 //! * version visibility, group member resolution, listed/prerelease filtering,
 //!   and proxy **package-delay** gating all come for free from
 //!   [`AppState::read_ops_for`] (the package detail's
-//!   [`AppState::cached_read_ops_for`]) +
-//!   [`RepoReadOps`] — the same ops the
+//!   [`AppState::cached_read_ops_for`]) + [`RepoReadOps`] — the same ops the
 //!   repository dispatcher uses, so browse can never surface a version the
 //!   protocol would hide.
 //!
@@ -258,8 +257,7 @@ pub struct BrowseResult {
 /// `GET /browse/packages` — cross-repository search.
 ///
 /// Iterates every repository the principal may read (honoring
-/// `anonymous_read`), runs
-/// [`RepoReadOps::search`] on each, merges the hits,
+/// `anonymous_read`), runs [`RepoReadOps::search`] on each, merges the hits,
 /// then sorts + paginates the merged set. A `repo` filter restricts to a single
 /// repository, which then pages in its backend. `total` is the sum of the
 /// backends' `total_hits` (already filtered by the caller's package selector).
@@ -573,8 +571,7 @@ async fn package_target(
 /// (#836).
 ///
 /// A proxy, and a group's proxy members, are read
-/// [cached only](ProxyRepo::cached_only): the request
-/// asks no upstream, whatever the age of what is cached, and a package the
+/// [cached only](ProxyRepo::cached_only): the request asks no upstream, whatever the age of what is cached, and a package the
 /// proxy holds nothing of is not found (and not discovered by looking). The
 /// detail says when the upstream last listed the package (`cached_at`). Once
 /// that is past the proxy's metadata TTL, or older than its last edit or
@@ -691,10 +688,10 @@ async fn cached_detail(
     let holder = |version: &str| served_by.get(version).unwrap_or(repo);
 
     // For a proxy, and a group's serving proxies, also gather versions
-    // discovered upstream that are still inside the package-delay window. These are intentionally absent from
-    // `list_versions` (which only returns downloadable versions); we surface them
-    // so the UI can render a delay badge for content that exists but is not yet
-    // downloadable. A package whose *only* versions are delayed is still a real
+    // discovered upstream that are still inside the package-delay window. These
+    // are intentionally absent from `list_versions` (which only returns
+    // downloadable versions); we surface them so the UI can render a delay badge
+    // for content that exists but is not yet downloadable. A package whose *only* versions are delayed is still a real
     // package, so we must not 404 it just because `versions` is empty.
     let (mut gates, delayed) = match delays_of(state, &proxies, lower).await {
         Ok(delays) => delays,

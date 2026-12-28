@@ -4092,9 +4092,10 @@ impl MemberOpsFactory for WaitingFactory {
     }
 }
 
-/// A package's versions and registration are asked of the members at once,
-/// not one after another (#837): each of these answers only when both are
-/// asked. The merge still goes by priority, and says who has what.
+/// A resolver told to asks the members for a package's versions and
+/// registration at once (#837, the package page's cached reads): each of
+/// these answers only when both are asked. The merge still goes by priority,
+/// and says who has what.
 #[tokio::test]
 async fn members_are_asked_for_a_package_at_once() {
     let pool = common::pool().await;
@@ -4125,7 +4126,8 @@ async fn members_are_asked_for_a_package_at_once() {
         authz,
         TEST_MAX_DEPTH,
     )
-    .with_format(Arc::new(nuget()));
+    .with_format(Arc::new(nuget()))
+    .members_at_once();
 
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let by_member = g.versions_by_member(&group.name, "sample").await.unwrap();
@@ -4143,4 +4145,137 @@ async fn members_are_asked_for_a_package_at_once() {
     })
     .await
     .expect("the members were asked one after another");
+}
+
+/// A proxy member that records when a read of it starts and ends, and
+/// yields in between.
+struct Recorded {
+    name: &'static str,
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Recorded {
+    async fn read(&self) -> FakeProxy {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("{} asked", self.name));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("{} answered", self.name));
+        FakeProxy {
+            versions: vec!["1.0.0"],
+            fail: false,
+        }
+    }
+}
+
+#[async_trait]
+impl RepoReadOps for Recorded {
+    async fn list_versions(
+        &self,
+        repo: &str,
+        id: &str,
+    ) -> Result<Vec<forge_core::repo::VersionEntry>, RepoError> {
+        self.read().await.list_versions(repo, id).await
+    }
+
+    async fn resolve_nupkg(
+        &self,
+        _repo: &str,
+        _id: &str,
+        _version: &str,
+    ) -> Result<Option<NupkgLocation>, RepoError> {
+        Ok(None)
+    }
+
+    async fn resolve_nuspec(
+        &self,
+        _repo: &str,
+        _id: &str,
+        _version: &str,
+    ) -> Result<Option<Vec<u8>>, RepoError> {
+        Ok(None)
+    }
+
+    async fn registration(
+        &self,
+        repo: &str,
+        id: &str,
+    ) -> Result<Vec<forge_core::repo::RegistrationEntry>, RepoError> {
+        self.read().await.registration(repo, id).await
+    }
+
+    async fn dated_registration(
+        &self,
+        repo: &str,
+        id: &str,
+    ) -> Result<Vec<forge_core::repo::RegistrationEntry>, RepoError> {
+        self.read().await.registration(repo, id).await
+    }
+
+    async fn search(
+        &self,
+        _repo: &str,
+        _params: &SearchParams,
+    ) -> Result<forge_core::repo::SearchResult, RepoError> {
+        Err(FakeProxy::err())
+    }
+}
+
+struct RecordedFactory(HashMap<i64, Arc<Recorded>>);
+
+impl MemberOpsFactory for RecordedFactory {
+    fn ops_for(&self, member: &Repository) -> Result<Arc<dyn RepoReadOps>, RepoError> {
+        Ok(self.0[&member.id].clone())
+    }
+}
+
+/// A client's read asks a group's members one after another: the second is
+/// not asked before the first has answered, so one request holds at most
+/// one upstream conversation at a time.
+#[tokio::test]
+async fn a_client_read_asks_the_members_one_after_another() {
+    let pool = common::pool().await;
+    let first = seed_proxy_member(&pool).await;
+    let second = seed_proxy_member(&pool).await;
+    let group = seed_group(&pool).await;
+    for (member, priority) in [(&first, 100), (&second, 10)] {
+        repository_dao::add_group_member(&pool, group.id, member.id, priority)
+            .await
+            .unwrap();
+    }
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let member = |name| {
+        Arc::new(Recorded {
+            name,
+            log: log.clone(),
+        })
+    };
+    let g = GroupRepo::new(
+        pool.clone(),
+        user(&pool).await,
+        Arc::new(RecordedFactory(HashMap::from([
+            (first.id, member("first")),
+            (second.id, member("second")),
+        ]))),
+        Authz::new(pool.clone(), Cache::l1_only(16)),
+        TEST_MAX_DEPTH,
+    )
+    .with_format(Arc::new(nuget()));
+
+    let in_turn = [
+        "first asked",
+        "first answered",
+        "second asked",
+        "second answered",
+    ];
+    g.list_versions(&group.name, "sample").await.unwrap();
+    assert_eq!(std::mem::take(&mut *log.lock().unwrap()), in_turn);
+    g.registration(&group.name, "sample").await.unwrap();
+    assert_eq!(std::mem::take(&mut *log.lock().unwrap()), in_turn);
+    g.dated_registration(&group.name, "sample").await.unwrap();
+    assert_eq!(std::mem::take(&mut *log.lock().unwrap()), in_turn);
 }
