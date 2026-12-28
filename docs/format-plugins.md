@@ -541,12 +541,15 @@ changes. Any other failure answers 500: an answer the format cannot use, a
 document over its size bound.
 
 The conversations of an instance hold their documents in one budget,
-`proxy.max_metadata_memory_bytes`, until the format has answered. A document
-that does not fit is let go while its conversation waits for room, up to the
-metadata timeout, and is then read again. A conversation that waited in vain
-gets the fetch back as a failure, as from an unavailable upstream: the
-request answers 503 with `Retry-After`, unless the format answers from a
-smaller document instead (npm: the abbreviated packument for the full one).
+`proxy.max_metadata_memory_bytes`, until the format has answered. When a
+document does not fit, its conversation lets go of every document it has and
+waits, up to the metadata timeout, for room for all of them at once. It then
+starts again: `upstream` is called with no fetches, as in the first round, and
+the documents are read again, mostly from the cache. When the room does not
+come free, the request answers 503 with `Retry-After`. Only a conversation
+that had no document but the refused ones gets those back as failures, as from
+an unavailable upstream, and may answer from a smaller document instead (npm:
+the abbreviated packument for the full one).
 
 The host sends a fetch only where the upstream points: to the origin (scheme,
 host and port) of `remote_url`, or to an origin that an absolute `http` or

@@ -9,12 +9,19 @@
 //! every request it was serving.
 //!
 //! So every conversation of the instance holds its documents' bytes in one
-//! [`DocumentBudget`] (`proxy.max_metadata_memory_bytes`). A document that does
-//! not fit is let go, and its conversation waits until others have given
-//! back enough (holding no document meanwhile), then reads it again (from
-//! the local cache, most often); a conversation still waiting after the
-//! metadata timeout gives up, and the request answers 503 with
-//! `Retry-After`. A document larger than the whole budget is read alone.
+//! [`DocumentBudget`] (`proxy.max_metadata_memory_bytes`), as its [`Share`].
+//! When a document does not fit, its conversation lets go of all its
+//! documents, those of its earlier rounds too, gives its share back, and
+//! waits until others have given back enough for all of them at once. Then
+//! it reads them again (from the local cache, most often). A conversation
+//! still waiting after the metadata timeout gives up, and the request
+//! answers 503 with `Retry-After`. A conversation whose documents are larger
+//! than the whole budget takes all of it, and reads them alone.
+//!
+//! A waiting conversation so holds no document and no byte of the budget:
+//! whoever holds bytes is reading, not waiting, and gives them back. Were a
+//! share kept while its conversation waits for more, conversations could
+//! wait for each other, or one for itself (#770).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,6 +42,75 @@ pub struct DocumentBudget {
 
 /// Bytes held in a [`DocumentBudget`], given back when dropped.
 pub type Held = OwnedSemaphorePermit;
+
+/// What one conversation holds of a [`DocumentBudget`], for all its documents
+/// together; given back when dropped.
+#[derive(Debug)]
+pub struct Share {
+    budget: DocumentBudget,
+    held: Option<Held>,
+    /// The bytes of the documents taken so far, the ones that found no room
+    /// included.
+    bytes: u64,
+    /// A document found no room.
+    short: bool,
+}
+
+impl Share {
+    /// A share of `budget` holding nothing yet.
+    pub fn new(budget: &DocumentBudget) -> Self {
+        Share {
+            budget: budget.clone(),
+            held: None,
+            bytes: 0,
+            short: false,
+        }
+    }
+
+    /// A share with room for `bytes` of documents, the whole budget at most,
+    /// waiting up to `wait` for them to come free. `None` when they did not.
+    /// The caller holds no other share meanwhile (see the module
+    /// documentation).
+    pub async fn with_room(budget: &DocumentBudget, bytes: u64, wait: Duration) -> Option<Self> {
+        Some(Share {
+            held: Some(budget.hold(bytes, wait).await?),
+            ..Share::new(budget)
+        })
+    }
+
+    /// Take a document of `bytes`: `true` when the share has room for it, or
+    /// what it lacks is free now. After a `false` every document is refused,
+    /// but still counted: [`Self::bytes`] is then what they all need.
+    pub fn take(&mut self, bytes: u64) -> bool {
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.short {
+            return false;
+        }
+        let held = self.held.as_ref().map_or(0, |held| held.num_permits());
+        let lacking = (self.budget.units_of(self.bytes) as usize).saturating_sub(held);
+        if lacking == 0 {
+            return true;
+        }
+        match self.budget.try_hold(lacking as u64 * UNIT_BYTES) {
+            Some(more) => match &mut self.held {
+                Some(held) => held.merge(more),
+                None => self.held = Some(more),
+            },
+            None => self.short = true,
+        }
+        !self.short
+    }
+
+    /// Whether the share holds nothing of the budget.
+    pub fn is_empty(&self) -> bool {
+        self.held.is_none()
+    }
+
+    /// The bytes of every document taken, refused ones included.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
 
 impl DocumentBudget {
     /// A budget of `bytes` (at least one unit).
@@ -103,6 +179,50 @@ mod tests {
         tokio::task::yield_now().await;
         drop(first);
         assert!(waiting.await.unwrap().is_some());
+    }
+
+    /// #770: a share grows as documents are taken, and once one finds no room
+    /// says what they all need, which it is then given at once.
+    #[tokio::test]
+    async fn a_share_counts_what_its_documents_need() {
+        let budget = DocumentBudget::new(10 * UNIT_BYTES);
+        let other = budget.try_hold(5 * UNIT_BYTES).unwrap();
+        let mut share = Share::new(&budget);
+        assert!(share.is_empty());
+        assert!(share.take(4 * UNIT_BYTES));
+        assert!(!share.take(3 * UNIT_BYTES));
+        // Refused though it fits what is free: its conversation waits anyway.
+        assert!(!share.take(UNIT_BYTES));
+        assert_eq!(share.bytes(), 8 * UNIT_BYTES);
+        let bytes = share.bytes();
+        drop(share);
+        assert!(budget.try_hold(5 * UNIT_BYTES).is_some());
+
+        let wait = Duration::from_millis(20);
+        assert!(Share::with_room(&budget, bytes, wait).await.is_none());
+        drop(other);
+        let mut share = Share::with_room(&budget, bytes, wait).await.unwrap();
+        assert!(!share.is_empty());
+        for size in [4, 3, 1] {
+            assert!(share.take(size * UNIT_BYTES));
+        }
+        // Within the bytes it asked for, it took nothing more.
+        assert!(budget.try_hold(2 * UNIT_BYTES).is_some());
+        drop(share);
+        assert!(budget.try_hold(10 * UNIT_BYTES).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_share_of_the_whole_budget_has_room_for_any_document() {
+        let budget = DocumentBudget::new(4 * UNIT_BYTES);
+        let wait = Duration::from_millis(20);
+        let mut share = Share::with_room(&budget, 6 * UNIT_BYTES, wait)
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            assert!(share.take(3 * UNIT_BYTES));
+        }
+        assert!(budget.try_hold(1).is_none());
     }
 
     #[test]

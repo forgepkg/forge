@@ -1975,14 +1975,20 @@ once) reads many of them at the same time. So the documents all reads of an
 instance hold at once share one budget, `proxy.max_metadata_memory_bytes`
 (256 MiB by default):
 
-- A read whose document does not fit lets it go and waits for others to
-  finish, up to `proxy.metadata_timeout_seconds`, then reads it again.
+- A read whose document does not fit lets go of every document it has and
+  waits for others to finish, up to `proxy.metadata_timeout_seconds`, until
+  there is room for all of them at once. Then it starts again, mostly from
+  the in-process cache or the stored copies. A waiting read holds no document
+  and nothing of the budget, so reads never wait for each other in a circle.
 - A read still waiting then answers **503** with `Retry-After`, which npm and
   NuGet clients retry, and Forge logs a warning naming
   `proxy.max_metadata_memory_bytes`. The instance keeps serving everything
   else, where growing past its memory limit would have had it killed with
   every request it was serving.
-- A document larger than the whole budget is read alone.
+- A read whose documents are together larger than the whole budget takes all
+  of it and is served alone. A small budget therefore makes large reads take
+  turns; it does not make them fail by itself. Such a read can hold more than
+  the budget, up to the bound of one operation below.
 
 One operation (a version listing, dating the package delay) reads up to 256
 documents, 4 at a time. It holds at most 4 × `proxy.max_metadata_bytes` of
