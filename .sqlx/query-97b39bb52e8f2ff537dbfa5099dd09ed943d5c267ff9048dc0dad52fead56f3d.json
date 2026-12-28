@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE repository_import\n        SET state = CASE WHEN cancel_requested THEN 'cancelled' ELSE 'queued' END,\n            finished_at = CASE WHEN cancel_requested THEN now() ELSE finished_at END,\n            updated_at = now(),\n            run_id = NULL,\n            locked_until = NULL,\n            cancel_requested = false\n        WHERE id = $1 AND run_id = $2 AND state = 'running'\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "97b39bb52e8f2ff537dbfa5099dd09ed943d5c267ff9048dc0dad52fead56f3d"
+}

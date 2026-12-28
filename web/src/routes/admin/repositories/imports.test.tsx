@@ -25,6 +25,7 @@ import { searchOptions } from '~/lib/search'
  *  - an import shows its progress, its conflicts on demand, and a completed
  *    import's failed items are retried with the password it no longer holds;
  *    the form starts from the last import;
+ *  - an import whose runs ended with their instance shows how many;
  *  - an npm hosted repository offers the import of a registry, with named
  *    packages and scopes, and shows its dist-tag conflicts;
  *  - a raw hosted repository offers the import of a raw repository, with
@@ -80,6 +81,7 @@ function imp(over: Partial<ImportView>): ImportView {
     state: 'completed',
     phase: 'copy',
     cancel_requested: false,
+    unfinished_runs: 0,
     source_server: 'Nexus/3.70.1-02 (OSS)',
     source_total: 10,
     listing: 'search',
@@ -340,6 +342,27 @@ describe('import', () => {
     await userEvent.click(retry)
     await waitFor(() => expect(resumed).toEqual({ retry_failed: true, password: 's3cret' }))
     expect(requests('POST', '/imports/7/resume')).toHaveLength(1)
+  })
+
+  it('shows how many runs of an import did not finish', async () => {
+    const error =
+      "the import's run did not finish 3 times; the instance may have run out of memory"
+    mockApi({
+      repositories: [repo({})],
+      imports: [
+        imp({ id: 9, state: 'running', unfinished_runs: 1 }),
+        imp({ id: 8, state: 'failed', unfinished_runs: 3, last_error: error }),
+        imp({}),
+      ],
+    })
+    await renderAt('/manage/repositories/nuget-internal/import')
+    const running = await screen.findByRole('article', { name: 'Import 9' })
+    expect(within(running).getByText('1 unfinished run')).toBeInTheDocument()
+    const failed = screen.getByRole('article', { name: 'Import 8' })
+    expect(within(failed).getByText('3 unfinished runs')).toBeInTheDocument()
+    expect(within(failed).getByText(error)).toBeInTheDocument()
+    const completed = screen.getByRole('article', { name: 'Import 7' })
+    expect(within(completed).queryByText(/unfinished/)).not.toBeInTheDocument()
   })
 
   it('offers the import on an npm hosted repository, with packages and scopes', async () => {

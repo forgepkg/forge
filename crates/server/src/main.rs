@@ -222,11 +222,20 @@ async fn run(config: Config) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::from_std(listener).context("register the listener")?;
     tracing::info!(%bind_addr, "forge-server listening");
 
-    forge_server::serve::serve(listener, app, serve_options, shutdown_signal()).await;
+    // The running import is released as soon as the shutdown starts: draining
+    // may outlast the time the instance is given, and a killed one leaves a
+    // lease that expires, which counts against the import.
+    let import_stop = workers.import_stop.clone();
+    let shutdown = async move {
+        shutdown_signal().await;
+        tokio::spawn(async move { import_stop.stop().await });
+    };
+    forge_server::serve::serve(listener, app, serve_options, shutdown).await;
 
     // In-flight requests have drained; stop the background loops. Every worker
     // step is idempotent / lease-fenced, so an interrupted pass is resumed by
     // the next instance.
+    workers.import_stop.stop().await;
     workers.abort();
     // Download counts not written yet would be lost with the process.
     downloads.write_pending().await;

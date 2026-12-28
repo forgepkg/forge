@@ -1,0 +1,54 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH dead AS (\n            SELECT id FROM repository_import\n            WHERE state = 'running' AND locked_until < $1 AND unfinished_runs + 1 >= $2\n            FOR UPDATE SKIP LOCKED\n        )\n        UPDATE repository_import i\n        SET state = CASE WHEN i.cancel_requested THEN 'cancelled' ELSE 'failed' END,\n            last_error = CASE WHEN i.cancel_requested THEN NULL ELSE $3 END,\n            unfinished_runs = i.unfinished_runs + 1,\n            finished_at = $1,\n            updated_at = $1,\n            run_id = NULL,\n            locked_until = NULL,\n            cancel_requested = false\n        FROM dead\n        WHERE i.id = dead.id\n        RETURNING i.id, i.state, i.unfinished_runs\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "repository_import",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "repository_import",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "unfinished_runs",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "repository_import",
+            "name": "unfinished_runs"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Int4",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "9336ac32aa0092fbad6670f41e733e1113a31263958ba4b7e13dfe7c217ccb7a"
+}

@@ -231,6 +231,10 @@ pub struct ImportView {
     /// `scan` or `copy`.
     pub phase: String,
     pub cancel_requested: bool,
+    /// Runs that ended without their worker finishing them (the instance
+    /// died, out of memory for one), since the import was started or last
+    /// resumed. The third fails the import.
+    pub unfinished_runs: i32,
     /// The `Server` header the source answered the preflight with.
     pub source_server: Option<String>,
     /// How many packages the feed's search finds: what it reported in the
@@ -287,6 +291,7 @@ async fn view(
         state: import.state,
         phase: import.phase,
         cancel_requested: import.cancel_requested,
+        unfinished_runs: import.unfinished_runs,
         source_server: import.source_server,
         source_total: import.source_total,
         listing: import.scan_listing,

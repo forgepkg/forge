@@ -53,7 +53,8 @@
 //! 8. **Imports** — claims a queued import (or one whose instance
 //!    died) with `FOR UPDATE SKIP LOCKED` and a lease it renews, so an import
 //!    runs on one instance at a time; every instance runs the loop
-//!    ([`crate::import`]).
+//!    ([`crate::import`]). A shutdown releases the running import
+//!    ([`ImportStop`]).
 //!
 //! 9. **Metrics inventory** — only with the metrics exported
 //!    (`telemetry.metrics`): counts repositories, their versions and stored
@@ -86,6 +87,7 @@ use sqlx::PgPool;
 use tokio::task::JoinHandle;
 use tracing::Instrument;
 
+use crate::import::{ImportStop, ImportWorker};
 use crate::state::AppState;
 
 /// Handles to the spawned worker loops. Dropping/aborting them stops the loops.
@@ -123,6 +125,9 @@ pub struct WorkerHandles {
     pub blob_cache: Option<JoinHandle<()>>,
     /// Runs imports into hosted repositories, one at a time per instance.
     pub import: JoinHandle<()>,
+    /// Stops the imports in order, before the loops are aborted: the running
+    /// one is released to the other instances.
+    pub import_stop: ImportStop,
     /// Counts the inventory for the metrics. Present only with the metrics
     /// exported (`telemetry.metrics`).
     pub metrics_inventory: Option<JoinHandle<()>>,
@@ -328,10 +333,13 @@ pub fn spawn_all(state: &AppState) -> WorkerHandles {
     });
 
     // Imports: the lease decides which instance runs an import.
+    let import_stop = ImportStop::default();
     let import = {
-        let state = state.clone();
+        let (state, stop) = (state.clone(), import_stop.clone());
         supervise("import", move || {
-            crate::import::ImportWorker::new(state.clone()).spawn_loop()
+            ImportWorker::new(state.clone())
+                .with_stop(stop.clone())
+                .spawn_loop()
         })
     };
 
@@ -367,6 +375,7 @@ pub fn spawn_all(state: &AppState) -> WorkerHandles {
         crypto_rotation,
         blob_cache,
         import,
+        import_stop,
         metrics_inventory,
         traffic,
     }
