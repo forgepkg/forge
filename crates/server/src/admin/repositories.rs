@@ -615,19 +615,35 @@ fn normalize_docker_host(raw: &str, base_urls: &BaseUrls) -> Result<String, Stri
 }
 
 /// A group's `writable_member`: an existing hosted repository of the
-/// group's `format`, whose id is stored.
+/// group's `format`, whose id is stored. It must be a member of the existing
+/// group `group`; a group being created (`None`) has no members yet, and
+/// takes no publishes until the repository is added.
 async fn validate_writable_member(
     state: &AppState,
     name: &str,
     format: &str,
+    group: Option<i64>,
 ) -> Result<i64, Response> {
-    match repository_dao::find_repository_by_name(&state.pool, name).await {
-        Ok(Some(r)) if r.format == format && r.kind() == RepoKind::Hosted => Ok(r.id),
-        Ok(_) => Err(bad_request(format!(
-            "writable_member {name:?} must be a hosted {format} repository (and a member of the group)"
-        ))),
-        Err(e) => Err(db_error(e)),
+    let member = match repository_dao::find_repository_by_name(&state.pool, name).await {
+        Ok(Some(r)) if r.format == format && r.kind() == RepoKind::Hosted => r.id,
+        Ok(_) => {
+            return Err(bad_request(format!(
+                "writable_member {name:?} must be a hosted {format} repository"
+            )))
+        }
+        Err(e) => return Err(db_error(e)),
+    };
+    if let Some(group) = group {
+        let members = repository_dao::group_members(&state.pool, group)
+            .await
+            .map_err(db_error)?;
+        if !members.iter().any(|(m, _)| m.id == member) {
+            return Err(bad_request(format!(
+                "writable_member {name:?} must be a member of the group: add it first"
+            )));
+        }
     }
+    Ok(member)
 }
 
 /// The unique violation of a docker host already in use.
@@ -753,6 +769,7 @@ pub async fn create(State(state): State<AppState>, Json(body): Json<CreateRepo>)
         images.then_some(body.format.as_str()),
         package.then_some(body.format.as_str()),
         parsed_kind,
+        None,
         &body.name,
         DockerOptions {
             host: body.host.clone().map(Some),
@@ -1133,13 +1150,15 @@ impl DockerOptions {
 /// of an images format (`images`: its format, Docker) takes them.
 ///
 /// A group of a package format (`writable`: its format) takes a writable
-/// member too: where its clients' publishes and changes land.
-#[allow(clippy::result_large_err)]
+/// member too: where its clients' publishes and changes land. `id` is the
+/// repository being updated, `None` for one being created.
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
 async fn docker_options(
     state: &AppState,
     images: Option<&str>,
     writable: Option<&str>,
     kind: RepoKind,
+    id: Option<i64>,
     name: &str,
     options: DockerOptions,
     existing: &serde_json::Map<String, serde_json::Value>,
@@ -1154,7 +1173,7 @@ async fn docker_options(
                 "host, immutable_tags and latest_mutable are only valid for docker repositories, writable_member for docker and package groups",
             ));
         }
-        return writable_member_option(state, writable, kind, options.writable_member, config)
+        return writable_member_option(state, writable, kind, id, options.writable_member, config)
             .await;
     };
     // Path-based routing names an image `<repository>/<image>`: the
@@ -1193,16 +1212,26 @@ async fn docker_options(
     if let Some(latest) = options.latest_mutable {
         config.insert(LATEST_MUTABLE_KEY.into(), json!(latest));
     }
-    writable_member_option(state, Some(images), kind, options.writable_member, config).await
+    writable_member_option(
+        state,
+        Some(images),
+        kind,
+        id,
+        options.writable_member,
+        config,
+    )
+    .await
 }
 
-/// Merge a group's `writable_member` (a hosted repository of `format`;
+/// Merge a group's `writable_member` (a hosted repository of `format`, and a
+/// member of the group `id` unless it is being created;
 /// `Some(None)`: cleared) into `config`.
 #[allow(clippy::result_large_err)]
 async fn writable_member_option(
     state: &AppState,
     format: Option<&str>,
     kind: RepoKind,
+    id: Option<i64>,
     member: Option<Option<String>>,
     mut config: serde_json::Map<String, serde_json::Value>,
 ) -> Result<serde_json::Map<String, serde_json::Value>, Response> {
@@ -1213,7 +1242,7 @@ async fn writable_member_option(
     }
     match (member, format) {
         (Some(Some(member)), Some(format)) => {
-            let member = validate_writable_member(state, &member, format).await?;
+            let member = validate_writable_member(state, &member, format, id).await?;
             config.insert(WRITABLE_MEMBER_ID_KEY.into(), json!(member));
         }
         (Some(None), _) => {
@@ -1455,6 +1484,7 @@ pub async fn update(
         images.then_some(existing.format.as_str()),
         package.then_some(existing.format.as_str()),
         existing.kind(),
+        Some(existing.id),
         &final_name,
         DockerOptions {
             host: body.host.clone(),

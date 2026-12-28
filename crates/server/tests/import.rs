@@ -27,7 +27,8 @@
 //!   a failed item, and the scan goes on with the other names;
 //! * Docker: the catalog paged, a multi-platform index with its children, a
 //!   cosign signature tag, and a referrer from the referrers API or, without
-//!   it, through the referrers tag schema, digests kept;
+//!   it, through the referrers tag schema, digests kept; a tag pushed to
+//!   Forge while its layers are copied is decided by what the write finds;
 //! * an import stored before imports read the formats' protocols lists and
 //!   resumes;
 //! * with `[crypto]`, the password is sealed at rest;
@@ -53,7 +54,8 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use common::{make_nupkg, make_nupkg_with_payload, ServerOpts, TestServer};
-use forge_server::import::ImportWorker;
+use forge_db::import_dao;
+use forge_server::import::{ImportStop, ImportWorker};
 use serde_json::{json, Value};
 use sha2::Digest;
 
@@ -136,6 +138,9 @@ struct SourceState {
     redirecting: HashSet<String>,
     /// Requests with the import's credentials, by path.
     hits: HashMap<String, usize>,
+    /// Paths (`/repository/...`) whose next answer waits for the test: it
+    /// meets the request at the barrier, and once more to let it go on.
+    held: HashMap<String, Arc<tokio::sync::Barrier>>,
 }
 
 /// A version of an npm package at a mock registry.
@@ -357,6 +362,11 @@ async fn answer(state: &Mutex<SourceState>, base: &str, req: Request) -> Respons
             .into_response();
     }
     let path = req.uri().path().to_string();
+    let held = state.lock().unwrap().held.remove(&path);
+    if let Some(barrier) = held {
+        barrier.wait().await;
+        barrier.wait().await;
+    }
     {
         let mut s = state.lock().unwrap();
         *s.hits.entry(path.clone()).or_default() += 1;
@@ -1215,6 +1225,192 @@ async fn a_killed_import_resumes_without_duplicating_anything() {
     .await
     .unwrap();
     assert_eq!(shared, 0);
+}
+
+/// Expire the lease of the import `id`, as when the instance that ran it died.
+async fn expire_lease(srv: &TestServer, id: i64) {
+    let expired = sqlx::query(
+        "UPDATE repository_import SET locked_until = now() - interval '1 second' \
+         WHERE id = $1 AND state = 'running'",
+    )
+    .bind(id)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    assert_eq!(expired.rows_affected(), 1, "import {id} is not running");
+}
+
+/// Claim the import that is due as a worker does, and die with it: its lease
+/// expires. Returns the import's id.
+async fn claim_and_die(srv: &TestServer) -> Option<i64> {
+    let mut tx = forge_db::begin(&srv.pool).await.unwrap();
+    let now = forge_db::db_now(&mut *tx).await.unwrap();
+    let claimed = import_dao::claim_next(&mut tx, now, chrono::Duration::seconds(120))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let (import, _) = claimed?;
+    expire_lease(srv, import.id).await;
+    Some(import.id)
+}
+
+#[tokio::test]
+async fn an_import_whose_runs_kill_the_process_is_failed_after_three() {
+    let srv = forge().await;
+    let source = Source::start().await;
+    source.nuget(
+        "nuget-hosted",
+        "Acme.Lib",
+        "1.0.0",
+        make_nupkg("Acme.Lib", "1.0.0"),
+        "2021-01-01T00:00:00.000+00:00",
+    );
+    let repo = repo_name("nuget-deadly");
+    create_repo(&srv, json!({"name": repo, "kind": "hosted"})).await;
+    let id = start(&srv, &repo, from(source.feed_url("nuget-hosted"))).await;
+    // The import behind it in the queue.
+    let next_repo = repo_name("nuget-next");
+    create_repo(&srv, json!({"name": next_repo, "kind": "hosted"})).await;
+    let next = start(&srv, &next_repo, from(source.feed_url("nuget-hosted"))).await;
+
+    // The view counts each run that ended without its worker.
+    for died in 0..3 {
+        assert_eq!(claim_and_die(&srv).await, Some(id), "after {died} runs");
+        let view = get_import(&srv, &repo, id).await;
+        assert_eq!(view["state"], "running", "{view}");
+        assert_eq!(view["unfinished_runs"], died, "{view}");
+    }
+
+    // The third expired lease fails it; the same claim takes the next one.
+    let claimed = ImportWorker::new(srv.state.clone()).tick().await.unwrap();
+    assert_eq!(claimed, Some(next));
+    assert_eq!(
+        get_import(&srv, &next_repo, next).await["state"],
+        "completed"
+    );
+    let failed = get_import(&srv, &repo, id).await;
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert_eq!(failed["unfinished_runs"], 3);
+    assert_eq!(
+        failed["last_error"],
+        "the import's run did not finish 3 times; the instance may have run out of memory"
+    );
+    assert!(failed["finished_at"].is_string(), "{failed}");
+    assert_eq!(failed["has_password"], true);
+    assert_eq!(claim_and_die(&srv).await, None);
+
+    // Resumed by an administrator, it starts counting again.
+    let resumed = admin(
+        &srv,
+        reqwest::Method::POST,
+        &format!("/admin/repositories/{repo}/imports/{id}/resume"),
+        None,
+    )
+    .await;
+    assert_eq!(resumed.status(), 200);
+    let resumed: Value = resumed.json().await.unwrap();
+    assert_eq!(resumed["unfinished_runs"], 0, "{resumed}");
+    assert_eq!(claim_and_die(&srv).await, Some(id));
+    let done = run(&srv, &repo, id).await;
+    assert_eq!(done["state"], "completed", "{done}");
+    assert_eq!(done["unfinished_runs"], 1);
+}
+
+#[tokio::test]
+async fn an_import_being_cancelled_when_its_last_run_died_is_cancelled() {
+    let srv = forge().await;
+    let source = Source::start().await;
+    source.nuget(
+        "nuget-hosted",
+        "Acme.Lib",
+        "1.0.0",
+        make_nupkg("Acme.Lib", "1.0.0"),
+        "2021-01-01T00:00:00.000+00:00",
+    );
+    let repo = repo_name("nuget-cancel-deadly");
+    create_repo(&srv, json!({"name": repo, "kind": "hosted"})).await;
+    let id = start(&srv, &repo, from(source.feed_url("nuget-hosted"))).await;
+    for _ in 0..3 {
+        assert_eq!(claim_and_die(&srv).await, Some(id));
+    }
+    import_dao::cancel(&srv.pool, id).await.unwrap();
+    assert_eq!(claim_and_die(&srv).await, None);
+    let view = get_import(&srv, &repo, id).await;
+    assert_eq!(view["state"], "cancelled", "{view}");
+    assert_eq!(view["last_error"], Value::Null);
+    assert_eq!(view["cancel_requested"], false);
+}
+
+#[tokio::test]
+async fn an_import_outlives_any_number_of_ordinary_restarts() {
+    let srv = forge().await;
+    let source = Source::start().await;
+    for i in 0..3 {
+        let id = format!("Acme.Part{i}");
+        source.nuget(
+            "nuget-hosted",
+            &id,
+            "1.0.0",
+            make_nupkg(&id, "1.0.0"),
+            "2021-01-01T00:00:00.000+00:00",
+        );
+    }
+    let repo = repo_name("nuget-restarts");
+    create_repo(&srv, json!({"name": repo, "kind": "hosted"})).await;
+    let id = start(&srv, &repo, from(source.feed_url("nuget-hosted"))).await;
+    // Slow enough that no run ends before its instance is stopped.
+    source.with(|s| s.delay = Duration::from_secs(30));
+
+    for _ in 0..4 {
+        let stop = ImportStop::default();
+        let worker = ImportWorker::new(srv.state.clone())
+            .with_stop(stop.clone())
+            .spawn_loop();
+        wait_for_state(&srv, &repo, id, "running").await;
+        stop.stop().await;
+        // Released at once: no lease to wait for, and nothing counted. The
+        // stopped loop claims nothing more.
+        let view = get_import(&srv, &repo, id).await;
+        assert_eq!(view["state"], "queued", "{view}");
+        assert_eq!(view["unfinished_runs"], 0, "{view}");
+        assert!(!worker.is_finished());
+        worker.abort();
+    }
+
+    // A cancel that waited for the stopped run is done with it.
+    let stop = ImportStop::default();
+    let worker = ImportWorker::new(srv.state.clone())
+        .with_stop(stop.clone())
+        .spawn_loop();
+    wait_for_state(&srv, &repo, id, "running").await;
+    import_dao::cancel(&srv.pool, id).await.unwrap();
+    stop.stop().await;
+    worker.abort();
+    assert_eq!(get_import(&srv, &repo, id).await["state"], "cancelled");
+
+    source.with(|s| s.delay = Duration::ZERO);
+    let resumed = admin(
+        &srv,
+        reqwest::Method::POST,
+        &format!("/admin/repositories/{repo}/imports/{id}/resume"),
+        None,
+    )
+    .await;
+    assert_eq!(resumed.status(), 200);
+    let done = run(&srv, &repo, id).await;
+    assert_eq!(done["state"], "completed", "{done}");
+    assert_eq!(done["progress"]["imported"], 3);
+}
+
+/// Wait until the import is in `state`.
+async fn wait_for_state(srv: &TestServer, repo: &str, id: i64, state: &str) {
+    for _ in 0..200 {
+        if get_import(srv, repo, id).await["state"] == state {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("import {id} did not become {state}");
 }
 
 #[tokio::test]
@@ -2387,6 +2583,227 @@ async fn docker_import_walks_the_catalog_and_copies_indexes_signatures_and_refer
     assert_eq!(done["state"], "completed");
     assert_eq!(done["progress"]["imported"], 0, "{done}");
     assert_eq!(done["progress"]["identical"], 5, "{done}");
+}
+
+/// Push the image of `cfg` and `layer` to `repo` as `docker push` does,
+/// under `tag`; returns its digest.
+async fn push(
+    srv: &TestServer,
+    repo: &str,
+    name: &str,
+    tag: &str,
+    cfg: &[u8],
+    layer: &[u8],
+) -> String {
+    let (user, _) = srv.admin_basic();
+    let bearer: Value = srv
+        .client()
+        .get(format!("{}/v2/token", srv.base_url))
+        .query(&[
+            ("service", "test.local"),
+            ("scope", &format!("repository:{repo}/{name}:pull,push")),
+        ])
+        .basic_auth(user, Some(srv.admin_token().await))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bearer = bearer["token"].as_str().unwrap();
+    let base = format!("{}/v2/{repo}/{name}", srv.base_url);
+    for blob in [cfg, layer] {
+        let resp = srv
+            .client()
+            .post(format!("{base}/blobs/uploads/"))
+            .query(&[("digest", digest(blob))])
+            .bearer_auth(bearer)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(blob.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201, "{}", resp.text().await.unwrap());
+    }
+    let manifest = image(cfg, layer);
+    let resp = srv
+        .client()
+        .put(format!("{base}/manifests/{tag}"))
+        .bearer_auth(bearer)
+        .header(header::CONTENT_TYPE, OCI_MANIFEST)
+        .body(manifest.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201, "{}", resp.text().await.unwrap());
+    digest(&manifest)
+}
+
+/// What an import did with `team/app:1.4`, whose layer it was copying when
+/// the tag was pushed to Forge.
+struct Raced {
+    srv: TestServer,
+    repo: String,
+    /// The import's only item.
+    item: Value,
+    import: Value,
+    /// The digests of the source's image, of the one Forge had when the
+    /// import started, and of the one pushed during the copy.
+    source: String,
+    before: Option<String>,
+    pushed: String,
+}
+
+impl Raced {
+    /// The digest the tag points at in the end.
+    async fn tagged(&self) -> String {
+        let repo_id = repository_id(&self.srv, &self.repo).await;
+        forge_db::oci_dao::find_tag(&self.srv.pool, repo_id, "team/app", "1.4")
+            .await
+            .unwrap()
+            .unwrap()
+            .manifest
+            .digest
+    }
+}
+
+/// Import `team/app:1.4` with `on_conflict` into a repository made with
+/// `settings`, which has another image under the tag if `tagged_before`,
+/// and push the tag once the import has decided and copies the layer:
+/// the source's own image if `same`, else a third one.
+async fn push_during_the_copy(
+    on_conflict: &str,
+    settings: Value,
+    tagged_before: bool,
+    same: bool,
+) -> Raced {
+    let srv = forge().await;
+    let source = Source::start().await;
+    let (registry, name, tag) = ("docker-hosted", "team/app", "1.4");
+    let (cfg, layer) = (config("amd64"), b"the source's layer".to_vec());
+    source.blob(registry, name, &cfg);
+    source.blob(registry, name, &layer);
+    let manifest = image(&cfg, &layer);
+    source.tag(registry, name, tag, OCI_MANIFEST, &manifest);
+
+    let repo = repo_name("docker-race");
+    let mut body = json!({"name": repo, "kind": "hosted", "format": "docker"});
+    body.as_object_mut()
+        .unwrap()
+        .extend(settings.as_object().unwrap().clone());
+    create_repo(&srv, body).await;
+    let before = if tagged_before {
+        Some(push(&srv, &repo, name, tag, &cfg, b"the layer before").await)
+    } else {
+        None
+    };
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let path = format!("/repository/{registry}/v2/{name}/blobs/{}", digest(&layer));
+    source.with(|s| s.held.insert(path, barrier.clone()));
+    let mut request = from(source.registry_url(registry));
+    request["on_conflict"] = json!(on_conflict);
+    let id = start(&srv, &repo, request).await;
+    let pushed_layer: &[u8] = if same { &layer } else { b"the pushed layer" };
+    let (import, pushed) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(run(&srv, &repo, id), async {
+            barrier.wait().await;
+            let pushed = push(&srv, &repo, name, tag, &cfg, pushed_layer).await;
+            barrier.wait().await;
+            pushed
+        })
+    })
+    .await
+    .expect("the import copies the layer and ends");
+    let mut items = items(&srv, &repo, id, None).await;
+    assert_eq!(items.len(), 1, "{items:?}");
+    Raced {
+        repo,
+        item: items.remove(0),
+        import,
+        source: digest(&manifest),
+        before,
+        pushed,
+        srv,
+    }
+}
+
+#[tokio::test]
+async fn a_tag_pushed_while_an_import_copies_it_is_a_conflict_and_stays() {
+    for (on_conflict, immutable) in [("skip", false), ("skip", true), ("fail", false)] {
+        let case = format!("{on_conflict}, immutable: {immutable}");
+        let settings = if immutable {
+            json!({"immutable_tags": true})
+        } else {
+            json!({})
+        };
+        let raced = push_during_the_copy(on_conflict, settings, false, false).await;
+        assert_eq!(raced.tagged().await, raced.pushed, "{case}");
+        assert_eq!(raced.item["state"], "conflict", "{case}: {}", raced.item);
+        let detail = raced.item["detail"].as_str().unwrap();
+        assert!(detail.contains(&raced.pushed), "{case}: {detail}");
+        assert_eq!(detail.contains("immutable"), immutable, "{case}: {detail}");
+        let ended = if on_conflict == "fail" {
+            "failed"
+        } else {
+            "completed"
+        };
+        assert_eq!(raced.import["state"], ended, "{case}: {}", raced.import);
+
+        // The source's manifest is not stored, and the layer copied for it
+        // is one the sweeper removes: the pushed image keeps its own.
+        let pool = &raced.srv.pool;
+        let repo_id = repository_id(&raced.srv, &raced.repo).await;
+        let find = |d: String| async move {
+            forge_db::oci_dao::find_manifest(pool, repo_id, "team/app", &d)
+                .await
+                .unwrap()
+        };
+        assert!(find(raced.source.clone()).await.is_none(), "{case}");
+        let links = || async {
+            sqlx::query_scalar::<_, String>(
+                "SELECT digest FROM oci_blob_link WHERE repository_id = $1 ORDER BY digest",
+            )
+            .bind(repo_id)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+        };
+        assert!(links().await.contains(&digest(b"the source's layer")));
+        sqlx::query("UPDATE oci_blob_link SET last_used_at = now() - interval '2 days'")
+            .execute(pool)
+            .await
+            .unwrap();
+        let day = chrono::Duration::days(1);
+        forge_server::images::gc::sweep_once(pool, day, day, day)
+            .await
+            .unwrap();
+        let mut kept = vec![digest(&config("amd64")), digest(b"the pushed layer")];
+        kept.sort();
+        assert_eq!(links().await, kept, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn the_same_image_pushed_while_an_import_copies_it_is_identical() {
+    for on_conflict in ["skip", "overwrite"] {
+        let raced = push_during_the_copy(on_conflict, json!({}), false, true).await;
+        assert_eq!(raced.pushed, raced.source);
+        assert_eq!(raced.tagged().await, raced.source, "{on_conflict}");
+        assert_eq!(raced.item["state"], "identical", "{}", raced.item);
+    }
+}
+
+#[tokio::test]
+async fn an_overwriting_import_moves_a_tag_pushed_meanwhile_and_names_what_it_replaced() {
+    for tagged_before in [false, true] {
+        let raced = push_during_the_copy("overwrite", json!({}), tagged_before, false).await;
+        assert_eq!(raced.tagged().await, raced.source);
+        assert_eq!(raced.item["state"], "replaced", "{}", raced.item);
+        let detail = raced.item["detail"].as_str().unwrap();
+        assert!(detail.contains(&raced.pushed), "{detail}");
+        assert_ne!(raced.before.as_ref(), Some(&raced.pushed));
+    }
 }
 
 #[tokio::test]

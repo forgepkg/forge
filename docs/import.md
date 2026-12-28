@@ -154,10 +154,11 @@ package through the SHA-256 its index lists.
    - A Docker tag is copied like `crane copy`: digests are kept, and the
      manifests go through the same checks as a `docker push` (every blob and
      child present, the repository's immutable tags). A layer the repository
-     holds already is not downloaded again. Then the referrers the
-     registry's referrers API lists for the tag's manifest (signatures,
-     SBOMs) are copied. A registry without that API keeps them under tags
-     (cosign's `sha256-<digest>.sig`, the referrers tag schema's
+     holds already is not downloaded again. A tag pushed to Forge while its
+     layers are copied follows `on_conflict` like one Forge had before. Then
+     the referrers the registry's referrers API lists for the tag's manifest
+     (signatures, SBOMs) are copied. A registry without that API keeps them
+     under tags (cosign's `sha256-<digest>.sig`, the referrers tag schema's
      `sha256-<digest>`), which are copied like any other. An untagged
      manifest no tag or referrer reaches is not copied, and a Docker schema 1
      manifest is refused as on a push (its tag fails).
@@ -345,8 +346,9 @@ lists the items of one outcome, with the reason of each conflict or failure.
 An import fails (and can be resumed) when the source's listing cannot be
 read after a few attempts, when 25 items in a row fail (the source went
 away, the credentials stopped working), on a conflict with
-`on_conflict: fail`, or when the administrator who started it is no longer
-one.
+`on_conflict: fail`, when the administrator who started it is no longer
+one, or when three of its runs ended with their instance
+([below](#credentials-and-workers)).
 
 Running an import again later copies only what is new at the source:
 everything Forge already has is `identical` (npm: a dist-tag the source moved
@@ -365,5 +367,16 @@ again.
 
 Every instance runs the import worker; an import runs on one instance at a
 time, which holds it with a lease in Postgres that it renews while it works.
-When that instance dies, another takes the import over once the lease has
-expired (two minutes) and continues it.
+An instance that is shut down in order (a deploy, a restart) releases its
+import, and another continues it at once.
+
+When the instance dies instead, another takes the import over once the lease
+has expired (two minutes) and continues it. The import may be what killed it
+(a document of the source that does not fit in its memory), so such runs are
+counted, in `unfinished_runs`, which the web UI shows. The third fails the
+import, with "the import's run did not finish 3 times; the instance may have
+run out of memory", rather than taking down one instance after another. The
+count is of the import's runs since it was started or last resumed, whatever
+they copied: resume the import, once the instances have more memory or the
+source no longer has what they died of, and it continues where it stopped
+with a count of zero.

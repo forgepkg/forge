@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import { createFileRoute, Link, useNavigate } from '@tanstack/react-router'
+import { createFileRoute, Link, useNavigate, useRouter } from '@tanstack/react-router'
 
 import {
   browseReposQueryOptions,
@@ -104,6 +104,10 @@ export const Route = createFileRoute('/_app/repos/$repo')({
       // Rendered by the component (`useBrowseRepos`), with a retry.
     }
   },
+  // A fresh screen for each repository: without it, moving from one straight to
+  // another keeps the search box, the selected raw file and the queries'
+  // previous data, and the file's actions then act on the new repository (#954).
+  remountDeps: ({ params }) => params.repo,
   component: RepoBrowse,
 })
 
@@ -123,6 +127,7 @@ function RepoBrowse() {
   const prerelease = raw.prerelease ?? false
   const skip = raw.skip ?? 0
   const navigate = useNavigate({ from: Route.fullPath })
+  const router = useRouter()
   const repos = useBrowseRepos()
   // Unknown here (not readable, or gone): treated as NuGet, whose search
   // answers with the server's verdict.
@@ -155,6 +160,13 @@ function RepoBrowse() {
   useEffect(() => {
     if (input === q) return
     const t = setTimeout(() => {
+      // Already on the way to another page, whose loader keeps this one on
+      // screen: the search would land in that page's URL (#954).
+      const here = router.matchRoute(
+        { to: Route.fullPath, params: { repo } },
+        { pending: router.state.status === 'pending', includeSearch: false },
+      )
+      if (!here) return
       setSyncedQ(input)
       void navigate({
         search: { q: input, prerelease, skip: 0 },
@@ -162,7 +174,7 @@ function RepoBrowse() {
       })
     }, 300)
     return () => clearTimeout(t)
-  }, [input, q, prerelease, navigate])
+  }, [input, q, prerelease, navigate, router, repo])
 
   function setSkip(nextSkip: number) {
     void navigate({ search: { q, prerelease, skip: nextSkip } })

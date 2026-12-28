@@ -290,6 +290,10 @@ docker pull forge.example.com/docker/nginx:1.27
   read on the group and write on that member. The group keeps the member
   when it is renamed; once it is deleted, the group has no writable member
   until one is set again.
+  A new group may name it before it is added; an existing group only names
+  one of its members (`400` otherwise), and the member cannot be removed from
+  the group (`409`) until another is named or the setting is cleared
+  (`"writable_member": null`).
 - **Dependency-confusion guard**: an image under one of the group's
   `reserved_prefixes` (namespaces such as `acme/`) is never served by a
   proxy member, and with `prefer_hosted` (on by default) neither is an image

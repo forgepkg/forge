@@ -13,7 +13,6 @@ import { meKeys, meQueryOptions } from '~/api/me'
 import { authKeys, authSessionQueryOptions, logout } from '~/api/auth'
 import { ApiError, onUnauthorized } from '~/lib/httpClient'
 import { clearSession, onAuthChange } from '~/lib/auth'
-import { useBrowseRepos } from '~/queries/useBrowseRepos'
 import { useMe } from '~/queries/useMe'
 import { AppRail } from '~/components/AppRail'
 import { Icon, Logo, ToastProvider } from '~/components/ui'
@@ -46,19 +45,17 @@ export const Route = createFileRoute('/_app')({
 
 /**
  * The authenticated app shell: the navigation rail on the left (the places,
- * Administration, the readable repositories, the current user with the theme
- * switch and Sign out) and the content column. Below 900px the rail is a
- * drawer behind the menu button of a top bar. The Administration section is
- * rendered **only** when `is_admin` is true (the route guard in `AdminLayout`
- * is the hard enforcement; this is the cosmetic half — readers never see the
- * links).
+ * Administration, the current user with the theme switch and Sign out) and the
+ * content column. Below 900px the rail is a drawer behind the menu button of a
+ * top bar. The Administration section is rendered **only** when `is_admin` is
+ * true (the route guard in `AdminLayout` is the hard enforcement; this is the
+ * cosmetic half — readers never see the links).
  */
 function AppLayout() {
   const me = useMe()
   const queryClient = useQueryClient()
   const router = useRouter()
   const pathname = useRouterState({ select: (s) => s.location.pathname })
-  const repos = useBrowseRepos()
   // The phone drawer; closed again by every navigation.
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [drawerPath, setDrawerPath] = useState(pathname)
@@ -174,7 +171,6 @@ function AppLayout() {
             pathname={pathname}
             isAdmin={isAdmin}
             username={username}
-            repos={Array.isArray(repos.data) ? repos.data : []}
             onSignOut={() => void signOut()}
             onClose={() => setDrawerOpen(false)}
           />

@@ -98,7 +98,7 @@ function imagePage(total: number, images: string[]): ImagesResult {
   }
 }
 
-/** Queries scoped to the page (the rail lists the repositories too). */
+/** Queries scoped to the page, without the rail. */
 function main() {
   return within(screen.getByRole('main'))
 }

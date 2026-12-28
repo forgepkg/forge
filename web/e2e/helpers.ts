@@ -157,7 +157,7 @@ export async function waitForPackage(
 
 /**
  * The navigation rail (`<nav aria-label="Main">`): Browse, Your tokens, the
- * Administration links for admins, the readable repositories and the user.
+ * Administration links for admins, and the user.
  */
 export function rail(page: import('@playwright/test').Page) {
   return page.getByRole('navigation', { name: 'Main' })

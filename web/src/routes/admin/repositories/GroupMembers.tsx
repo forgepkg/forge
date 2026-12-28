@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { createFileRoute, useNavigate } from '@tanstack/react-router'
+import { createFileRoute, Link, useNavigate } from '@tanstack/react-router'
 
 import {
   useAddMember,
@@ -46,9 +46,11 @@ export const Route = createFileRoute(
  * exceed the nesting depth, and that reason is shown inline. Members share
  * the group's format (a NuGet group holds NuGet repositories, a docker group
  * docker ones; the server answers 400 otherwise), so only those are offered.
- * An owner cannot be removed until it is unflagged. Removing a member, and
- * unflagging the last owner (the group then trusts every hosted member
- * equally), wait for a confirmation in a dialog.
+ * An owner cannot be removed until it is unflagged, nor the group's writable
+ * member until the group's settings name another or none; a writable member
+ * that is no member (the group then refuses changes) is pointed out.
+ * Removing a member, and unflagging the last owner (the group then trusts
+ * every hosted member equally), wait for a confirmation in a dialog.
  *
  * A member can be scoped to package ids (`packages`, glob patterns such as
  * `@fortawesome/*`): the group then asks it about those ids alone, which
@@ -77,6 +79,16 @@ function GroupMembers() {
       r.name !== name &&
       !memberNames.has(r.name) &&
       (groupFormat === undefined || r.format === groupFormat),
+  )
+
+  // Named, but not (yet, or no longer) a member: the group takes no changes.
+  const writable = group?.writable_member
+  const writableMissing =
+    writable != null && members.data !== undefined && !memberNames.has(writable)
+  const settingsLink = (
+    <Link to="/manage/repositories/$repo" params={{ repo: name }}>
+      group&rsquo;s settings
+    </Link>
   )
 
   const [member, setMember] = useState('')
@@ -199,8 +211,17 @@ function GroupMembers() {
                   }
                 : undefined
             }
+            writableMember={writable}
             packagesPlaceholder={packagesPlaceholder}
           />
+        )}
+
+        {writableMissing && (
+          <Notice tone="warn">
+            The group&rsquo;s writable member {writable} is not one of its
+            members, and the group takes no changes into a repository it does
+            not serve. Add it below, or name another in the {settingsLink}.
+          </Notice>
         )}
 
         {update.isError && (
@@ -215,9 +236,18 @@ function GroupMembers() {
         {remove.isError && (
           <Notice tone="danger">
             {remove.error.body || remove.error.message}
-            {/* 409 = the member is an owner; the toggle above unflags it. */}
+            {/* 409 = the member is an owner, which the toggle above unflags,
+                or else the writable member, which the settings name. */}
             {remove.error.status === 409 &&
-              ` Clear the owner box of ${remove.variables} first, then remove it.`}
+              (members.data?.find((m) => m.name === remove.variables)?.owner ? (
+                ` Clear the owner box of ${remove.variables} first, then remove it.`
+              ) : (
+                <>
+                  {' '}
+                  Change the writable member in the {settingsLink} first, then
+                  remove it.
+                </>
+              ))}
           </Notice>
         )}
       </Panel>

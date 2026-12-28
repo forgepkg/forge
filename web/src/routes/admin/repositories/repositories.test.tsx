@@ -1183,6 +1183,52 @@ describe('admin repositories', () => {
     expect(screen.getByText('releases')).toBeInTheDocument()
   })
 
+  it('removing the writable member shows the 409 reason and where to change it', async () => {
+    mockApi({
+      repositories: [
+        repo({ id: 1, name: 'grp', kind: 'group', writable_member: 'releases' }),
+      ],
+      members: [{ name: 'releases', kind: 'hosted', priority: 50, owner: false, packages: [] }],
+      onRemoveMember: () =>
+        new Response("this member is the group's writable member", { status: 409 }),
+    })
+
+    const user = userEvent.setup()
+    await renderAt('/manage/repositories/grp/members')
+
+    expect(await screen.findByText(/^The group.s writable member\.$/)).toBeInTheDocument()
+    expect(screen.queryByText(/is not one of its members/)).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Remove' }))
+    await user.click(
+      within(screen.getByRole('dialog')).getByRole('button', { name: 'Remove releases' }),
+    )
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent(
+      /this member is the group's writable member Change the writable member in the group.s settings first, then remove it\./,
+    )
+    expect(alert).not.toHaveTextContent('owner box')
+    expect(within(alert).getByRole('link')).toHaveAttribute(
+      'href',
+      '/manage/repositories/grp',
+    )
+  })
+
+  it('points out a writable member that is not a member of the group', async () => {
+    mockApi({
+      repositories: [
+        repo({ id: 1, name: 'grp', kind: 'group', writable_member: 'elsewhere' }),
+      ],
+      members: [{ name: 'releases', kind: 'hosted', priority: 50, owner: false, packages: [] }],
+    })
+    await renderAt('/manage/repositories/grp/members')
+
+    expect(await screen.findByText(/is not one of its members/)).toHaveTextContent(
+      'writable member elsewhere is not one of its members, and the group takes no changes into a repository it does not serve',
+    )
+    expect(screen.queryByText(/^The group.s writable member\.$/)).toBeNull()
+  })
+
   it('asks before unflagging the last owner; sends nothing until confirmed', async () => {
     const patches: Array<{ member: string; body: unknown }> = []
     mockApi({

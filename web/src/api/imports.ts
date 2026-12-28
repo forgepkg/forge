@@ -100,6 +100,11 @@ export interface ImportView {
   state: ImportState
   phase: 'scan' | 'copy'
   cancel_requested: boolean
+  /**
+   * Runs that ended without their worker finishing them (the instance died),
+   * since the import was started or last resumed; the third fails it.
+   */
+  unfinished_runs: number
   /** The `Server` header the source answered the preflight with. */
   source_server: string | null
   /** How many packages the feed's search reported in the preflight (npm: the registry's search, or `/-/all`). */

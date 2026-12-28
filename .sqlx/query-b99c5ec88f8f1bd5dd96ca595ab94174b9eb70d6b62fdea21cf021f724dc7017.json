@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, repository_id, url, source_repository, registry_url, names, distribution,\n               public_key, username,\n               (password_enc IS NOT NULL) AS \"has_password!\",\n               on_conflict, concurrency, dry_run, state, phase, scan_listing, cursor,\n               cancel_requested, source_server, source_total,\n               last_error, created_by, created_at, started_at, finished_at, updated_at\n        FROM repository_import\n        WHERE id = $1\n        ",
+  "query": "\n        SELECT id, repository_id, url, source_repository, registry_url, names, distribution,\n               public_key, username,\n               (password_enc IS NOT NULL) AS \"has_password!\",\n               on_conflict, concurrency, dry_run, state, phase, scan_listing, cursor,\n               cancel_requested, unfinished_runs, source_server, source_total,\n               last_error, created_by, created_at, started_at, finished_at, updated_at\n        FROM repository_import\n        WHERE repository_id = $1\n        ORDER BY id DESC\n        LIMIT $2\n        ",
   "describe": {
     "columns": [
       {
@@ -198,6 +198,17 @@
       },
       {
         "ordinal": 18,
+        "name": "unfinished_runs",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "repository_import",
+            "name": "unfinished_runs"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
         "name": "source_server",
         "type_info": "Text",
         "origin": {
@@ -208,7 +219,7 @@
         }
       },
       {
-        "ordinal": 19,
+        "ordinal": 20,
         "name": "source_total",
         "type_info": "Int8",
         "origin": {
@@ -219,7 +230,7 @@
         }
       },
       {
-        "ordinal": 20,
+        "ordinal": 21,
         "name": "last_error",
         "type_info": "Text",
         "origin": {
@@ -230,7 +241,7 @@
         }
       },
       {
-        "ordinal": 21,
+        "ordinal": 22,
         "name": "created_by",
         "type_info": "Int8",
         "origin": {
@@ -241,7 +252,7 @@
         }
       },
       {
-        "ordinal": 22,
+        "ordinal": 23,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -252,7 +263,7 @@
         }
       },
       {
-        "ordinal": 23,
+        "ordinal": 24,
         "name": "started_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -263,7 +274,7 @@
         }
       },
       {
-        "ordinal": 24,
+        "ordinal": 25,
         "name": "finished_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -274,7 +285,7 @@
         }
       },
       {
-        "ordinal": 25,
+        "ordinal": 26,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -287,6 +298,7 @@
     ],
     "parameters": {
       "Left": [
+        "Int8",
         "Int8"
       ]
     },
@@ -309,6 +321,7 @@
       false,
       true,
       false,
+      false,
       true,
       true,
       true,
@@ -319,5 +332,5 @@
       false
     ]
   },
-  "hash": "46146a653d8ab302b5e875b89c5bc55e976af9f8e40a397135a38e40a01cb258"
+  "hash": "b99c5ec88f8f1bd5dd96ca595ab94174b9eb70d6b62fdea21cf021f724dc7017"
 }

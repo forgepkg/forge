@@ -77,7 +77,7 @@ function PackageDetailPage() {
   const [reason, setReason] = useState('')
   const toast = useToast()
   const refresh = useRefreshPackage(repo, id)
-  // The repository's format and kind, from the (cached) list the rail shows too.
+  // The repository's format and kind, from the (cached) repository list.
   const repos = useBrowseRepos()
   const repoInfo = Array.isArray(repos.data)
     ? repos.data.find((r) => r.name === repo)

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        DELETE FROM group_member\n        WHERE group_id = $1 AND member_id = $2 AND NOT owner\n          AND NOT EXISTS (\n              SELECT 1 FROM repository g\n              WHERE g.id = $1 AND g.config->'writable_member_id' = to_jsonb($2::bigint)\n          )\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f49d2974ff6242e570fa033e2638321c00ee34651b9fd053422ac6adcbcebcfd"
+}
