@@ -237,6 +237,9 @@ pub struct GroupRepo {
     /// kept for the resolver's lifetime: a request's reads walk one graph
     /// (#537).
     graphs: tokio::sync::Mutex<HashMap<String, Arc<GroupGraph>>>,
+    /// How many members a read that needs every member's answer asks at a
+    /// time: one, unless [`Self::members_at_once`].
+    members_at_once: usize,
 }
 
 /// What one member of a group lists of a package
@@ -618,7 +621,18 @@ impl GroupRepo {
             max_depth,
             format: None,
             graphs: tokio::sync::Mutex::new(HashMap::new()),
+            members_at_once: 1,
         }
+    }
+
+    /// Ask the members for a package's versions and registration a few
+    /// ([`MEMBER_SEARCHES`]) at a time, for reads that ask no upstream: the
+    /// web UI's package page, from the cache (#837). Without it, as for a
+    /// client, the members are asked one after another, so one request holds
+    /// at most one upstream conversation at a time.
+    pub fn members_at_once(mut self) -> Self {
+        self.members_at_once = MEMBER_SEARCHES;
+        self
     }
 
     /// Order merged versions by `format`'s precedence instead of by string.
@@ -882,7 +896,8 @@ impl GroupRepo {
     ) -> Result<Vec<MemberVersions>, RepoError> {
         let graph = self.group_graph(repo).await?;
         let members = self.serving_members_for_id(&graph, id).await?;
-        let answers = a_few_at_a_time(
+        let answers = in_member_order(
+            self.members_at_once,
             members
                 .iter()
                 .map(|m| m.ops.list_versions(&m.repo.name, id))
@@ -934,7 +949,8 @@ impl GroupRepo {
         let graph = self.group_graph(repo).await?;
         let members = self.serving_members_for_id(&graph, id).await?;
 
-        let answers = a_few_at_a_time(
+        let answers = in_member_order(
+            self.members_at_once,
             members
                 .iter()
                 .map(|m| {
@@ -1841,8 +1857,8 @@ fn upstream_window(wanted: usize) -> usize {
         .min(SearchParams::MAX_TAKE)
 }
 
-/// How many members a group asks at a time, in a search and where a read
-/// needs every member's answer.
+/// How many members a group asks at a time in a search, and for a package
+/// where [`GroupRepo::members_at_once`].
 const MEMBER_SEARCHES: usize = 4;
 
 /// Whether a group search reads `leaf` through its upstream's search: an
@@ -1880,13 +1896,15 @@ async fn first_search(
     Ok(MemberSearch::upstream(window, result))
 }
 
-/// The answers of `reads`, one per member and in their order, asked
-/// [`MEMBER_SEARCHES`] at a time: a slow member (a proxy whose upstream does
-/// not answer) holds up the merge once, not every member after it.
-async fn a_few_at_a_time<T>(reads: Vec<futures_util::future::BoxFuture<'_, T>>) -> Vec<T> {
+/// The answers of `reads`, one per member and in their order, `at_once` of
+/// them asked at a time.
+async fn in_member_order<T>(
+    at_once: usize,
+    reads: Vec<futures_util::future::BoxFuture<'_, T>>,
+) -> Vec<T> {
     use futures_util::StreamExt;
     futures_util::stream::iter(reads)
-        .buffered(MEMBER_SEARCHES)
+        .buffered(at_once)
         .collect()
         .await
 }

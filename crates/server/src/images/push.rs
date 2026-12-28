@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 use super::digest::ContentDigest;
 use super::dispatch::{Decision, RequestCtx, Target};
-use super::{Failure, ImgResult, Registry, RequestBodyError};
+use super::{mutable, Failure, ImgResult, Registry, RequestBodyError};
 
 /// A manifest [`Registry::commit_manifest`] stored.
 pub(crate) struct CommittedManifest {
@@ -630,10 +630,9 @@ impl Registry {
             stored.ingest_token,
         )
         .await?;
-        let immutable = t.repo.immutable_tags();
         let mut written = Vec::with_capacity(tags.len());
         for tag in tags {
-            let mutable = !immutable || (tag == "latest" && t.repo.latest_mutable());
+            let mutable = mutable::may_move(&t.repo, &t.image, tag);
             let may_move = mutable && move_tags;
             written.push(
                 match oci_dao::set_tag(&mut tx, t.repo.id, &t.image, tag, manifest_id, may_move)

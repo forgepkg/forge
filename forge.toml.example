@@ -88,7 +88,10 @@ credentials = "static"
 access_key = "minioadmin"       # static only
 secret_key = "minioadmin"       # static only
 force_path_style = true         # (default: true) required for versitygw/MinIO
-multipart_threshold = 8388608   # (default: 8 MiB) switch to multipart above this many bytes
+# Uploads of at least this many bytes go up as S3 multipart uploads, smaller
+# ones in one PUT (at most 5 GiB). Lower it when a proxy in front of the object
+# store limits the size of a request body.
+multipart_threshold = 1073741824  # (default: 1 GiB)
 # Dedup PUTs with `If-None-Match: *` instead of HEAD-then-PUT: auto | on | off.
 # "auto" tries the conditional PUT and falls back to HEAD-then-PUT for the
 # process lifetime if the backend rejects it; "on" forces it (AWS S3, MinIO and

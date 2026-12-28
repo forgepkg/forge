@@ -53,14 +53,24 @@ async fn object_lifecycle() {
 }
 
 /// Multipart path: a body above the (small) threshold uploads via multipart and
-/// round-trips intact.
+/// round-trips intact. ~10 MiB make multiple parts.
 #[tokio::test]
 async fn multipart_upload_round_trips() {
-    // 9 MiB threshold-1 trick: set threshold to 4 MiB and upload ~10 MiB so we
-    // exercise multiple parts.
-    let store = common::blob_store_with_threshold(4 * 1024 * 1024).await;
+    large_upload_round_trips(4 * 1024 * 1024).await;
+}
+
+/// The same body under the threshold goes up in one PUT and round-trips intact.
+#[tokio::test]
+async fn large_single_put_round_trips() {
+    large_upload_round_trips(1024 * 1024 * 1024).await;
+}
+
+/// Upload ~10 MiB with this multipart `threshold`, read it back, and upload it
+/// again, which is a dedup hit.
+async fn large_upload_round_trips(threshold: u64) {
+    let store = common::blob_store_with_threshold(threshold).await;
     let n = common::unique();
-    let key = format!("test/multipart/{n}");
+    let key = format!("test/large/{n}");
 
     // ~10 MiB of pseudo-random-ish but deterministic content.
     let mut body = Vec::with_capacity(10 * 1024 * 1024);
@@ -84,8 +94,11 @@ async fn multipart_upload_round_trips() {
         .read_to_end(&mut got)
         .await
         .unwrap();
-    assert_eq!(got.len(), body.len(), "multipart length matches");
-    assert_eq!(got, body, "multipart bytes match");
+    assert_eq!(got.len(), body.len(), "length matches");
+    assert!(got == body, "bytes match");
+
+    let uploaded_again = store.put_if_absent(&key, tmp.path()).await.unwrap();
+    assert!(!uploaded_again, "second put is a dedup hit");
 
     store.delete(&key).await.unwrap();
 }

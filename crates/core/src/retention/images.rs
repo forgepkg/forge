@@ -115,7 +115,7 @@ impl ImageRule {
 
 /// Compile a tag glob: `*`, `?`, `[…]` and `{a,b}` over the whole tag, case
 /// sensitive (`pr-*`, `release-*`). A plain tag matches itself.
-fn tag_glob(pattern: &str) -> Result<globset::Glob, globset::Error> {
+pub fn tag_glob(pattern: &str) -> Result<globset::Glob, globset::Error> {
     globset::GlobBuilder::new(pattern)
         .literal_separator(false)
         .build()

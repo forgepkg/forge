@@ -17,7 +17,7 @@ import { httpClient } from '~/lib/httpClient'
  *    updatable.
  *  - Docker repositories (`format: "docker"`, served at `/v2/`) carry their
  *    own options — `host`, `immutable_tags`, `latest_mutable`,
- *    `writable_member` — which the server refuses on a NuGet repository (and
+ *    `mutable_tags`, `writable_member` — which the server refuses on a NuGet repository (and
  *    `package_delay_seconds` / `allow_redeploy` on a docker one). Raw
  *    repositories (`format: "raw"`, served at `/repository/`) likewise —
  *    `deployment_policy`, `content_disposition`, `max_age_seconds`. npm
@@ -84,6 +84,12 @@ export interface RepoView {
   immutable_tags: boolean
   /** Hosted docker with `immutable_tags`: `latest` may still be moved. */
   latest_mutable: boolean
+  /**
+   * Hosted docker with `immutable_tags`: the patterns of the other tags that
+   * may still be moved: a tag of any image (`10.*`), or an image and a tag
+   * (`team/*:*`).
+   */
+  mutable_tags: string[]
   /** Docker group: the hosted member a push to the group goes to. */
   writable_member: string | null
   /**
@@ -173,6 +179,8 @@ export interface CreateRepo {
   immutable_tags?: boolean
   /** Hosted docker only (meaningful with `immutable_tags`). */
   latest_mutable?: boolean
+  /** Hosted docker only (meaningful with `immutable_tags`). */
+  mutable_tags?: string[]
   /** Docker group only: name of a hosted docker repository pushes go to. */
   writable_member?: string
   /** Hosted only: the largest push it accepts, in bytes. Absent: the default. */
@@ -221,6 +229,8 @@ export interface UpdateRepo {
   immutable_tags?: boolean
   /** Hosted docker only. */
   latest_mutable?: boolean
+  /** Hosted docker only; replaces the whole list, `[]` clears it. */
+  mutable_tags?: string[]
   /** Docker group only; `null` clears it (pushes to the group are refused). */
   writable_member?: string | null
   /** Hosted only; `null` clears it (the format's default applies). */

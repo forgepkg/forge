@@ -19,6 +19,7 @@ import {
   Panel,
   SelectField,
   Switch,
+  TextareaField,
   TextField,
   type IconName,
 } from '~/components/ui'
@@ -29,9 +30,9 @@ import { intervalFromSeconds, UNIT_SECONDS, type IntervalUnit } from '~/lib/dura
  * Shared repository create/edit form. Kind-conditional fields:
  *
  *  - **hosted** → the deployment policy (raw, NuGet, npm) / `immutable_tags`
- *                 + `latest_mutable` (docker), and the upload limit
- *                 (`max_upload_bytes`, entered in MiB; empty = the format's
- *                 default)
+ *                 + `latest_mutable` + `mutable_tags` (docker), and the
+ *                 upload limit (`max_upload_bytes`, entered in MiB; empty =
+ *                 the format's default)
  *  - **proxy**  → `remote_url`, `package_delay_seconds` (entered as a
  *                 number and a unit) and its ordered
  *                 `package_delay_overrides` (by content selector or by
@@ -232,6 +233,8 @@ export interface RepoFormValues {
   immutable_tags: boolean
   /** Hosted docker with immutable tags: `latest` may still be moved. */
   latest_mutable: boolean
+  /** Hosted docker with immutable tags: patterns of other tags that may be moved. */
+  mutable_tags: string
   /** Docker or package group: hosted member pushes go to; blank = pushes refused. */
   writable_member: string
   /** Hosted: the upload limit in MiB; blank = the format's default. */
@@ -374,6 +377,7 @@ function seed(existing?: RepoView): RepoFormValues {
     host: existing?.host ?? '',
     immutable_tags: existing?.immutable_tags ?? false,
     latest_mutable: existing?.latest_mutable ?? false,
+    mutable_tags: (existing?.mutable_tags ?? []).join('\n'),
     writable_member: existing?.writable_member ?? '',
     max_upload_mib:
       existing?.max_upload_bytes != null ? bytesToMib(existing.max_upload_bytes) : '',
@@ -831,6 +835,25 @@ export function RepositoryForm({
                     <>
                       With immutable tags, <Code>latest</Code> may still be re-pointed to
                       a newer image.
+                    </>
+                  }
+                />
+                <TextareaField
+                  label="Allow moving other tags"
+                  name="mutable_tags"
+                  mono
+                  rows={3}
+                  value={values.mutable_tags}
+                  disabled={!values.immutable_tags}
+                  onChange={(e) => set('mutable_tags', e.target.value)}
+                  placeholder={'10.0\n11.0'}
+                  description={
+                    <>
+                      With immutable tags, the tags that may still be re-pointed, one per
+                      line, such as <Code>10.0</Code>: of every image, or of the one named
+                      before it, without this repository&apos;s name (
+                      <Code>team/app:10.0</Code>). <Code>*</Code> matches any characters (
+                      <Code>10.*</Code>, <Code>team/*:*</Code>).
                     </>
                   }
                 />
@@ -1379,6 +1402,9 @@ export function repositoryFacts(repo: RepoView): string[] {
     if (docker && repo.immutable_tags) {
       facts.push('immutable tags')
       if (repo.latest_mutable) facts.push('latest may move')
+      const n = repo.mutable_tags.length
+      if (n === 1) facts.push(`may move: ${repo.mutable_tags[0]}`)
+      else if (n > 1) facts.push(`${n} tag patterns may move`)
     } else if (!docker) {
       const policy = DEPLOYMENT_POLICY_FACTS[
         repo.deployment_policy ?? (repo.allow_redeploy ? 'allow_redeploy' : 'disable_redeploy')
@@ -1441,6 +1467,8 @@ export function toCreateBody(values: RepoFormValues): CreateRepo {
     if (docker) {
       body.immutable_tags = values.immutable_tags
       body.latest_mutable = values.immutable_tags && values.latest_mutable
+      const mutableTags = mutableTagsOf(values)
+      if (mutableTags.length > 0) body.mutable_tags = mutableTags
     } else {
       body.deployment_policy = values.deployment_policy
     }
@@ -1478,6 +1506,15 @@ export function toCreateBody(values: RepoFormValues): CreateRepo {
     }
   }
   return body
+}
+
+/**
+ * The patterns of the tags that may move, none without immutable tags. A comma
+ * separates two of them as well, except inside `{10,11}.0`.
+ */
+function mutableTagsOf(values: RepoFormValues): string[] {
+  if (!values.immutable_tags) return []
+  return values.mutable_tags.split(/(?:\s|,(?![^{}]*\}))+/).filter((p) => p !== '')
 }
 
 /** Split the reserved-prefixes field on commas, whitespace and newlines. */
@@ -1558,6 +1595,10 @@ export function toUpdateBody(
     const latestMutable = values.immutable_tags && values.latest_mutable
     if (latestMutable !== before.latest_mutable) {
       body.latest_mutable = latestMutable
+    }
+    const mutableTags = mutableTagsOf(values)
+    if (JSON.stringify(mutableTags) !== JSON.stringify(mutableTagsOf(before))) {
+      body.mutable_tags = mutableTags
     }
   }
   if (

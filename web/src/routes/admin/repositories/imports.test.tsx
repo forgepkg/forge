@@ -61,6 +61,7 @@ function repo(over: Partial<RepoView>): RepoView {
     host: null,
     immutable_tags: false,
     latest_mutable: false,
+    mutable_tags: [],
     writable_member: null,
     max_upload_bytes: null,
     ...over,
