@@ -1354,3 +1354,58 @@ async fn no_log_record_and_no_span_holds_the_secrets_of_an_upstream_url() {
         );
     }
 }
+
+/// The warning that the upstream documents being read hold all of
+/// `proxy.max_metadata_memory_bytes` names the document that was not read,
+/// without the token in its path, and so does the failure logged after it.
+#[tokio::test]
+async fn the_warning_of_a_spent_document_budget_holds_no_path_token() {
+    let admin = format!("admin{}@example.com", unique());
+    let srv = start_with(common::ServerOpts {
+        bootstrap_admin: Some((admin, "adminpw".into())),
+        // How long the request waits in vain for the budget.
+        extra_toml: Some("[proxy]\nmetadata_timeout_seconds = 1\n".into()),
+        ..Default::default()
+    })
+    .await;
+    let token = srv.admin_token().await;
+    let u = unique();
+    let secret = format!("budgettoken{u}");
+    let host = start_secret_upstream(&secret).await;
+    let proxy = format!("sbudget{u}");
+    create_repo(
+        &srv,
+        json!({
+            "name": proxy, "kind": "proxy",
+            "remote_url": format!("{host}/{secret}/v3/index.json"),
+            "package_delay_seconds": 0,
+        }),
+    )
+    .await;
+
+    // Other conversations hold the whole budget.
+    let budget = srv.state.upstream.document_budget();
+    let _held = budget
+        .hold(budget.bytes(), std::time::Duration::from_secs(1))
+        .await
+        .expect("the budget is free");
+    let id = format!("fine{u}");
+    let statuses = nuget_restore_traced(&srv, &token, &proxy, &id, "1.0.0", None).await;
+    assert_eq!(statuses[0], StatusCode::SERVICE_UNAVAILABLE);
+
+    let logs = export().logs.get_emitted_logs().expect("logs");
+    let logs: Vec<String> = logs.iter().map(|l| format!("{:?}", l.record)).collect();
+    let shown = format!("{host}/***/v3/index.json");
+    for message in [
+        "hold all of proxy.max_metadata_memory_bytes; not read",
+        "proxy upstream unavailable and nothing cached answers",
+    ] {
+        assert!(
+            logs.iter()
+                .any(|log| log.contains(message) && log.contains(&shown)),
+            "no {message:?} names {shown}"
+        );
+    }
+    let leaked: Vec<_> = logs.iter().filter(|log| log.contains(&secret)).collect();
+    assert!(leaked.is_empty(), "{leaked:#?}");
+}
