@@ -604,7 +604,8 @@ jobs:
   # debian:bookworm container: uploads (Nexus' raw-body POST and a PUT) of
   # packages built with dpkg-deb, the redeploy refusal and path traversal,
   # InRelease and Release.gpg verified with gpgv, apt-get update (no warning),
-  # install and upgrade with signed-by and auth.conf.d credentials, a signing
+  # install and upgrade with signed-by and auth.conf.d credentials, `all`
+  # packages on an architecture the repository holds no package of, a signing
   # key rotation, and a proxy of a mock mirror (signed with its own key)
   # installing again while the mirror is down (.github/scripts/apt-e2e.sh).
   apt-e2e:
