@@ -1,15 +1,27 @@
 import { useState, type ReactNode } from 'react'
 import { createFileRoute, Link, useNavigate } from '@tanstack/react-router'
 
-import { isTrafficRange, NONE, type TrafficOverview, type TrafficRange } from '~/api/traffic'
+import { INTERNAL, isTrafficRange, NONE, type TrafficOverview, type TrafficRange } from '~/api/traffic'
 import { formatBytes } from '~/lib/oci'
-import { asnLabel, countryName, dayLabel, repositoryLabel, share } from '~/lib/traffic'
+import {
+  areaHint,
+  areaLabel,
+  asnLabel,
+  countryName,
+  dayLabel,
+  otherPaths,
+  repositoryLabel,
+  share,
+  statusTone,
+  usedLabel,
+} from '~/lib/traffic'
 import { useTrafficOverview } from '~/queries/useTraffic'
 import { TRAFFIC_METRICS, TrafficChart, type TrafficMetric } from '~/components/TrafficChart'
 import { TrafficFilters } from '~/components/TrafficFilters'
 import { ErrorState } from '~/components/ErrorState'
 import {
   Button,
+  CellStack,
   EmptyState,
   Notice,
   Page,
@@ -19,6 +31,7 @@ import {
   Skeleton,
   Stat,
   StatRow,
+  StatusBadge,
   Table,
   TableBody,
   TableCell,
@@ -33,8 +46,14 @@ export interface TrafficSearch {
   instance?: string
   /** `-` for the requests to no repository. */
   repository?: string
+  /** What the requests to no repository asked for; `-` for not recorded. */
+  area?: string
+  /** The path of a URL outside the repositories. */
+  path?: string
+  /** The status it was answered with. */
+  status?: string
   network?: string
-  /** ISO code; `-` for unknown. */
+  /** ISO code; `internal`; `-` for unknown. */
   country?: string
   /** `0` for unknown. */
   asn?: string
@@ -49,6 +68,9 @@ export const Route = createFileRoute('/_app/manage/traffic')({
     range: isTrafficRange(search.range) ? search.range : undefined,
     instance: text(search.instance),
     repository: text(search.repository),
+    area: text(search.area),
+    path: text(search.path),
+    status: /^\d{3}$/.test(String(search.status ?? '')) ? String(search.status) : undefined,
     network: text(search.network),
     country: text(search.country),
     asn: /^\d+$/.test(String(search.asn ?? '')) ? String(search.asn) : undefined,
@@ -59,13 +81,16 @@ export const Route = createFileRoute('/_app/manage/traffic')({
 const count = new Intl.NumberFormat()
 
 /** The filters a list row sets: what it is, in the URL's words. */
-type Narrow = Pick<TrafficSearch, 'repository' | 'network' | 'country' | 'asn'>
+type Narrow = Pick<
+  TrafficSearch,
+  'repository' | 'area' | 'path' | 'status' | 'network' | 'country' | 'asn'
+>
 
 /**
  * The traffic screen (`/admin/traffic`): how many requests each client
- * network made to each repository, by day, and where they came from
- * (countries and autonomous systems, with a geolocation database). Every
- * list narrows the view: open a repository to see where its requests came
+ * network made to each repository, and to the web UI, the APIs and each way
+ * to sign in, by day, and where they came from (countries and autonomous
+ * systems, with a geolocation database). Every list narrows the view: open a repository to see where its requests came
  * from, a country or a network to see what it asked for. The range, the
  * instance and the filters are in the URL, so a view can be shared.
  */
@@ -77,6 +102,9 @@ function TrafficScreen() {
     range,
     instance: search.instance,
     repository: search.repository,
+    area: search.area,
+    path: search.path,
+    status: search.status,
     network: search.network,
     country: search.country,
     asn: search.asn,
@@ -89,7 +117,7 @@ function TrafficScreen() {
       <PageHeader
         title="Traffic"
         icon="Activity"
-        description="How many requests each client made to each repository, by day, over every instance, and where they came from. Open a repository, country, network or client to narrow the view to it."
+        description="How many requests each client made to each repository, to the web UI and the APIs, and to sign in, by day, over every instance, and where they came from. Open a repository, area, URL, status, country, network or client to narrow the view to it."
         actions={
           <Button href="/manage/traffic/settings" icon="Sliders" size="sm">
             Settings
@@ -136,6 +164,11 @@ function ActiveFilters({
       label: `Repository: ${search.repository === NONE ? repositoryLabel('') : search.repository}`,
     })
   }
+  if (search.area) {
+    active.push({ key: 'area', label: `Area: ${areaLabel(search.area === NONE ? '' : search.area)}` })
+  }
+  if (search.path) active.push({ key: 'path', label: `URL: ${search.path}` })
+  if (search.status) active.push({ key: 'status', label: `Status: ${search.status}` })
   if (search.country) {
     active.push({
       key: 'country',
@@ -143,7 +176,7 @@ function ActiveFilters({
     })
   }
   if (search.asn) {
-    active.push({ key: 'asn', label: `Network: ${search.asn === '0' ? 'Unknown' : `AS${search.asn}`}` })
+    active.push({ key: 'asn', label: `Network: ${asnLabel(Number(search.asn))}` })
   }
   if (search.network) active.push({ key: 'network', label: `Client: ${search.network}` })
   if (active.length === 0) return null
@@ -166,7 +199,15 @@ function ActiveFilters({
           size="sm"
           variant="ghost"
           onClick={() =>
-            onClear({ repository: undefined, country: undefined, asn: undefined, network: undefined })
+            onClear({
+              repository: undefined,
+              area: undefined,
+              path: undefined,
+              status: undefined,
+              country: undefined,
+              asn: undefined,
+              network: undefined,
+            })
           }
         >
           Clear all
@@ -193,6 +234,9 @@ function Body({ data }: { data: TrafficOverview }) {
   const [metric, setMetric] = useState<TrafficMetric>('requests')
   const [view, setView] = useState<'chart' | 'table'>('chart')
   const { totals, recording } = data
+  // The requests to no repository have a list of their own, by area.
+  const repositories = data.repositories.filter((r) => r.name)
+  const others = otherPaths(data)
   const located = recording.countries || recording.asns || totals.countries > 0 || totals.asns > 0
   return (
     <>
@@ -248,9 +292,9 @@ function Body({ data }: { data: TrafficOverview }) {
         )}
       </Panel>
 
-      <div className="grid gap-6 lg:grid-cols-2">
-        <Panel title="Repositories" count={data.repositories.length} flush>
-          {data.repositories.length === 0 ? (
+      <div className="grid items-start gap-6 lg:grid-cols-2">
+        <Panel title="Repositories" count={repositories.length} flush>
+          {repositories.length === 0 ? (
             <EmptyState title="No requests" icon="Repository" bordered={false} />
           ) : (
             <Table caption="Repositories by requests" dense>
@@ -261,13 +305,13 @@ function Body({ data }: { data: TrafficOverview }) {
                 <TableHeader align="right">Clients</TableHeader>
               </TableHead>
               <TableBody>
-                {data.repositories.map((r) => (
+                {repositories.map((r) => (
                   <TableRow key={r.name}>
                     <TableCell lead>
-                      <NarrowLink narrow={{ repository: r.name || NONE }}>{repositoryLabel(r.name)}</NarrowLink>
+                      <NarrowLink narrow={{ repository: r.name }}>{r.name}</NarrowLink>
                     </TableCell>
                     <TableCell align="right">{count.format(r.requests)}</TableCell>
-                    <TableCell align="right">{formatBytes(r.bytes)}</TableCell>
+                    <TableCell align="right" nowrap>{formatBytes(r.bytes)}</TableCell>
                     <TableCell align="right">{count.format(r.clients)}</TableCell>
                   </TableRow>
                 ))}
@@ -275,9 +319,92 @@ function Body({ data }: { data: TrafficOverview }) {
             </Table>
           )}
         </Panel>
+        <Panel title="Web UI, APIs and sign-in" count={data.areas.length} flush>
+          {data.areas.length === 0 ? (
+            <EmptyState title="No requests" icon="Globe" bordered={false} />
+          ) : (
+            <Table caption="Web UI, APIs and sign-in by requests" dense>
+              <TableHead>
+                <TableHeader>Area</TableHeader>
+                <TableHeader align="right">Requests</TableHeader>
+                <TableHeader align="right">Data sent</TableHeader>
+                <TableHeader align="right">Clients</TableHeader>
+              </TableHead>
+              <TableBody>
+                {data.areas.map((a) => (
+                  <TableRow key={a.area}>
+                    <TableCell lead>
+                      <CellStack sub={areaHint(a.area)}>
+                        <NarrowLink narrow={{ area: a.area || NONE, repository: undefined }}>
+                          {areaLabel(a.area)}
+                        </NarrowLink>
+                      </CellStack>
+                    </TableCell>
+                    <TableCell align="right">{count.format(a.requests)}</TableCell>
+                    <TableCell align="right" nowrap>{formatBytes(a.bytes)}</TableCell>
+                    <TableCell align="right">{count.format(a.clients)}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+        </Panel>
+      </div>
+
+      {data.paths.length > 0 && (
+        <Panel
+          title="URLs outside the repositories"
+          count={data.paths.length}
+          description="What the web UI, the APIs and sign-in were asked for, and the status they answered with. Only the path is kept, without its query and secrets."
+          flush
+        >
+          <Table caption="URLs outside the repositories by requests" dense>
+            <TableHead>
+              <TableHeader>URL</TableHeader>
+              <TableHeader>Status</TableHeader>
+              <TableHeader>Area</TableHeader>
+              <TableHeader align="right">Requests</TableHeader>
+              <TableHeader align="right">Data sent</TableHeader>
+              <TableHeader align="right">Clients</TableHeader>
+            </TableHead>
+            <TableBody>
+              {data.paths.map((p) => (
+                <TableRow key={`${p.status} ${p.path}`}>
+                  <TableCell lead className="break-all">
+                    <NarrowLink narrow={{ path: p.path }} mono>
+                      {p.path}
+                    </NarrowLink>
+                  </TableCell>
+                  <TableCell nowrap>
+                    <NarrowLink narrow={{ status: String(p.status) }}>
+                      <StatusBadge tone={statusTone(p.status)}>{p.status}</StatusBadge>
+                    </NarrowLink>
+                  </TableCell>
+                  <TableCell nowrap>{areaLabel(p.area)}</TableCell>
+                  <TableCell align="right">{count.format(p.requests)}</TableCell>
+                  <TableCell align="right" nowrap>{formatBytes(p.bytes)}</TableCell>
+                  <TableCell align="right">{count.format(p.clients)}</TableCell>
+                </TableRow>
+              ))}
+              {others.requests > 0 && (
+                <TableRow>
+                  <TableCell lead>Other URLs</TableCell>
+                  <TableCell />
+                  <TableCell />
+                  <TableCell align="right">{count.format(others.requests)}</TableCell>
+                  <TableCell align="right">{formatBytes(others.bytes)}</TableCell>
+                  <TableCell />
+                </TableRow>
+              )}
+            </TableBody>
+          </Table>
+        </Panel>
+      )}
+
+      <div className={located ? 'grid items-start gap-6 xl:grid-cols-2' : 'grid gap-6'}>
         <Panel
           title="Countries"
-          count={data.countries.filter((c) => c.country).length}
+          count={totals.countries}
           flush
           footer={located ? <Attribution /> : undefined}
         >
@@ -302,7 +429,7 @@ function Body({ data }: { data: TrafficOverview }) {
                   <TableRow key={c.country}>
                     <TableCell lead>
                       <NarrowLink narrow={{ country: c.country || NONE }}>{countryName(c.country)}</NarrowLink>
-                      {c.country && <span className="fg-muted fg-mono"> {c.country}</span>}
+                      {c.country && c.country !== INTERNAL && <span className="fg-muted fg-mono"> {c.country}</span>}
                     </TableCell>
                     <TableCell align="right">{count.format(c.requests)}</TableCell>
                     <TableCell align="right">{share(c.requests, totals.requests)}</TableCell>
@@ -313,45 +440,44 @@ function Body({ data }: { data: TrafficOverview }) {
             </Table>
           )}
         </Panel>
+        {located && (
+          <Panel
+            title="Networks"
+            count={data.asns.length}
+            description="The autonomous systems the requests came from: the provider or company each client network belongs to."
+            flush
+            footer={<Attribution />}
+          >
+            <Table caption="Autonomous systems by requests" dense>
+              <TableHead>
+                <TableHeader>Autonomous system</TableHeader>
+                <TableHeader align="right">Requests</TableHeader>
+                <TableHeader align="right">Share</TableHeader>
+                <TableHeader align="right">Data sent</TableHeader>
+                <TableHeader align="right">Clients</TableHeader>
+              </TableHead>
+              <TableBody>
+                {data.asns.map((a) => (
+                  <TableRow key={a.asn}>
+                    <TableCell lead>
+                      <NarrowLink narrow={{ asn: String(a.asn) }}>{asnLabel(a.asn, a.org)}</NarrowLink>
+                    </TableCell>
+                    <TableCell align="right">{count.format(a.requests)}</TableCell>
+                    <TableCell align="right">{share(a.requests, totals.requests)}</TableCell>
+                    <TableCell align="right" nowrap>{formatBytes(a.bytes)}</TableCell>
+                    <TableCell align="right">{count.format(a.clients)}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </Panel>
+        )}
       </div>
-
-      {located && (
-        <Panel
-          title="Networks"
-          count={data.asns.length}
-          description="The autonomous systems the requests came from: the provider or company each client network belongs to."
-          flush
-          footer={<Attribution />}
-        >
-          <Table caption="Autonomous systems by requests" dense>
-            <TableHead>
-              <TableHeader>Autonomous system</TableHeader>
-              <TableHeader align="right">Requests</TableHeader>
-              <TableHeader align="right">Share</TableHeader>
-              <TableHeader align="right">Data sent</TableHeader>
-              <TableHeader align="right">Clients</TableHeader>
-            </TableHead>
-            <TableBody>
-              {data.asns.map((a) => (
-                <TableRow key={a.asn}>
-                  <TableCell lead>
-                    <NarrowLink narrow={{ asn: String(a.asn) }}>{asnLabel(a.asn, a.org)}</NarrowLink>
-                  </TableCell>
-                  <TableCell align="right">{count.format(a.requests)}</TableCell>
-                  <TableCell align="right">{share(a.requests, totals.requests)}</TableCell>
-                  <TableCell align="right">{formatBytes(a.bytes)}</TableCell>
-                  <TableCell align="right">{count.format(a.clients)}</TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        </Panel>
-      )}
 
       <Panel
         title="Top clients"
         count={data.clients.length}
-        description="The client networks with the most requests (an IPv6 client counts by its /64). Open one to see which repositories it used, day by day."
+        description="The client networks with the most requests (an IPv6 client counts by its /64). Open one to see what it used, day by day."
         flush
       >
         {!recording.client_addresses && (
@@ -377,7 +503,7 @@ function Body({ data }: { data: TrafficOverview }) {
               <TableHeader align="right">Data sent</TableHeader>
               {located && <TableHeader>Country</TableHeader>}
               {located && <TableHeader>Network</TableHeader>}
-              <TableHeader>Repositories</TableHeader>
+              <TableHeader>Used</TableHeader>
               <TableHeader align="right">Days</TableHeader>
               <TableHeader>Last seen</TableHeader>
             </TableHead>
@@ -390,10 +516,10 @@ function Body({ data }: { data: TrafficOverview }) {
                     </NarrowLink>
                   </TableCell>
                   <TableCell align="right">{count.format(c.requests)}</TableCell>
-                  <TableCell align="right">{formatBytes(c.bytes)}</TableCell>
+                  <TableCell align="right" nowrap>{formatBytes(c.bytes)}</TableCell>
                   {located && <TableCell>{countryName(c.country)}</TableCell>}
                   {located && <TableCell>{asnLabel(c.asn, c.as_org)}</TableCell>}
-                  <TableCell>{c.repositories.map(repositoryLabel).join(', ')}</TableCell>
+                  <TableCell>{usedLabel(c.repositories, c.areas)}</TableCell>
                   <TableCell align="right">{count.format(c.days)}</TableCell>
                   <TableCell nowrap>{dayLabel(c.last_day)}</TableCell>
                 </TableRow>

@@ -5,8 +5,9 @@ import { httpClient } from '~/lib/httpClient'
  * object store (`crates/server/src/admin/traffic.rs`, `crates/traffic`).
  *
  *  - `GET /admin/traffic` answers the requests of a range of days over every
- *    instance (or the one `instance` names), by day, repository, country,
- *    autonomous system and client network, narrowed by the filters given.
+ *    instance (or the one `instance` names), by day, repository, area (what
+ *    the requests to no repository asked for), country, autonomous system and
+ *    client network, narrowed by the filters given.
  *  - `GET` / `PUT /admin/settings/traffic`: what is recorded and how long it
  *    is kept; `PUT` changes the fields it names.
  *  - `/admin/traffic/geoip`: the geolocation databases and the MaxMind
@@ -29,8 +30,14 @@ export function isTrafficRange(value: unknown): value is TrafficRange {
   return TRAFFIC_RANGES.some((r) => r.id === value)
 }
 
-/** What a filter value says for "none": no repository, no known country. */
+/** What a filter value says for "none": no repository, area or known country. */
 export const NONE = '-'
+
+/** The country of the internal networks (private addresses). */
+export const INTERNAL = 'internal'
+
+/** The autonomous system of the internal networks: a number never assigned. */
+export const INTERNAL_ASN = 4294967295
 
 /** An instance whose files the range holds. */
 export interface TrafficInstance {
@@ -60,18 +67,27 @@ export interface TrafficShare {
 export interface TrafficClient {
   /** The address, or an IPv6 address's /64. */
   network: string
-  /** ISO 3166-1 alpha-2; `""` unknown. */
+  /** ISO 3166-1 alpha-2; `internal`; `""` unknown. */
   country: string
-  /** `0` unknown. */
+  /** `INTERNAL_ASN`; `0` unknown. */
   asn: number
   as_org: string
   requests: number
   bytes: number
   /** The repositories it made the most requests to (`""`: none). */
   repositories: string[]
+  /** What its requests to no repository asked for, most requests first. */
+  areas: string[]
   days: number
   first_day: string | null
   last_day: string | null
+}
+
+/** The requests to one URL that were answered with one status. */
+export interface TrafficPath extends TrafficShare {
+  path: string
+  status: number
+  area: string
 }
 
 /** `GET /admin/traffic`. */
@@ -89,6 +105,17 @@ export interface TrafficOverview {
   days: TrafficDay[]
   /** `""` names the requests that addressed no repository. */
   repositories: ({ name: string } & TrafficShare)[]
+  /**
+   * What the requests to no repository asked for (`forge_traffic::Area`):
+   * `ui`, `api-admin`, `sign-in-sso`…; `""` for those counted before Forge
+   * told the areas apart.
+   */
+  areas: ({ area: string } & TrafficShare)[]
+  /**
+   * The URLs outside the repositories with the most requests, each by the
+   * status it was answered with. The path alone: no query, no secret.
+   */
+  paths: TrafficPath[]
   countries: ({ country: string } & TrafficShare)[]
   asns: ({ asn: number; org: string } & TrafficShare)[]
   clients: TrafficClient[]
@@ -150,6 +177,9 @@ export interface TrafficQuery {
   range: TrafficRange
   instance?: string
   repository?: string
+  area?: string
+  path?: string
+  status?: string
   network?: string
   country?: string
   asn?: string
@@ -173,6 +203,9 @@ export function fetchTrafficOverview(
       range: q.range,
       instance: q.instance,
       repository: q.repository,
+      area: q.area,
+      path: q.path,
+      status: q.status,
       network: q.network,
       country: q.country,
       asn: q.asn,

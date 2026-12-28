@@ -3,8 +3,8 @@
 //! Every key is under `traffic/v1/` in Forge's bucket:
 //!
 //! * `days/{date}/{instance}.parquet`: one instance's requests of a day
-//!   (UTC), a row per repository and client network with their country and
-//!   autonomous system; rewritten every minute while the day lasts. Kept as
+//!   (UTC), a row per repository (or URL outside them) and client network
+//!   with their country and autonomous system; rewritten every minute while the day lasts. Kept as
 //!   long as the settings say ([`TrafficSettings::retention_days`], two
 //!   weeks by default).
 //! * `geoip/{country,asn}.mmdb`: the geolocation databases
@@ -14,12 +14,13 @@
 //! two instances never write the same object and a restarted process (a new
 //! name) never overwrites what its predecessor wrote.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use futures_util::{stream, StreamExt};
 
+use crate::area::{Area, Outside};
 use crate::geo::{Geo, Location};
 use crate::objects::Objects;
 use crate::record::{Drained, OTHER};
@@ -32,6 +33,12 @@ pub const DAYS: &str = "traffic/v1/days/";
 /// [`OTHER`]: a bound on the memory and the file whatever the number of
 /// addresses.
 const MAX_DAY_ROWS: usize = 500_000;
+/// The URLs of an [`Area`] a day tells apart before new ones are counted as
+/// [`OTHER`]: a scanner that asks for random ones fills its area's alone.
+const MAX_DAY_PATHS: usize = 1_000;
+/// The rows of a day that may name a URL: past them, requests to no
+/// repository are counted by area, status and client network.
+const MAX_DAY_PATH_ROWS: usize = 100_000;
 /// Deletes and reads in flight at once.
 pub(crate) const CONCURRENCY: usize = 16;
 
@@ -124,6 +131,7 @@ pub fn instance_parts(id: &str) -> (String, Option<DateTime<Utc>>) {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct RowKey {
     repository: String,
+    outside: Option<Outside>,
     network: String,
     country: String,
     asn: u32,
@@ -144,9 +152,35 @@ struct RowCounts {
 #[derive(Debug, Default)]
 struct Day {
     rows: BTreeMap<RowKey, RowCounts>,
+    /// The URLs of the rows, by area.
+    paths: HashMap<Area, HashSet<String>>,
+    /// The rows that name one.
+    path_rows: usize,
     /// Where each network is, looked up once a day (again while unknown).
     located: HashMap<String, Location>,
     dirty: bool,
+}
+
+impl Day {
+    /// Count the row of `key` under [`OTHER`] URLs when it is new and there
+    /// is no room for its URL.
+    fn bound_path(&mut self, key: &mut RowKey) {
+        if self.rows.contains_key(key) {
+            return;
+        }
+        let Some(outside) = key.outside.as_mut().filter(|o| o.path != OTHER) else {
+            return;
+        };
+        let known = self.paths.entry(outside.area).or_default();
+        let room = self.path_rows < MAX_DAY_PATH_ROWS
+            && (known.len() < MAX_DAY_PATHS || known.contains(&outside.path));
+        if room {
+            known.insert(outside.path.clone());
+            self.path_rows += 1;
+        } else {
+            outside.path = OTHER.to_string();
+        }
+    }
 }
 
 /// What a flush did.
@@ -217,6 +251,7 @@ impl Flusher {
                 (
                     RowKey {
                         repository: key.repository,
+                        outside: key.outside,
                         network: String::new(),
                         country: at.country,
                         asn: at.asn,
@@ -228,6 +263,7 @@ impl Flusher {
                 (
                     RowKey {
                         repository: key.repository,
+                        outside: key.outside,
                         network: key.network,
                         country: String::new(),
                         asn: 0,
@@ -236,6 +272,7 @@ impl Flusher {
                     String::new(),
                 )
             };
+            day.bound_path(&mut row.0);
             if day.rows.len() >= MAX_DAY_ROWS && !day.rows.contains_key(&row.0) {
                 row.0.network = OTHER.to_string();
                 row.1.clear();
@@ -306,9 +343,15 @@ fn day_rows(start: i64, day: &mut Day, geo: &Geo) -> Vec<DayRow> {
                 at
             }
         };
+        let (area, path, status) = key.outside.as_ref().map_or(("", "", 0), |o| {
+            (o.area.as_str(), o.path.as_str(), i64::from(o.status))
+        });
         rows.push(DayRow {
             day: start,
             repository: key.repository.clone(),
+            area: area.to_string(),
+            path: path.to_string(),
+            status,
             network: key.network.clone(),
             address: counts.address.clone(),
             country: at.country,
@@ -402,6 +445,11 @@ mod tests {
         Event {
             at: t(at),
             bytes: 10,
+            outside: Outside {
+                area: Area::Ui,
+                path: "/login".into(),
+                status: 200,
+            },
             noted: Noted {
                 client: client.parse().ok(),
                 network: Some(client.into()),
@@ -467,7 +515,15 @@ mod tests {
             ),
             ("192.0.2.1", "DE", 64_500, "Example AS")
         );
+        assert_eq!(
+            (npm.area.as_str(), npm.path.as_str(), npm.status),
+            ("", "", 0)
+        );
         let other = day.iter().find(|r| r.repository.is_empty()).unwrap();
+        assert_eq!(
+            (other.area.as_str(), other.path.as_str(), other.status),
+            ("ui", "/login", 200)
+        );
         assert_eq!(
             (other.country.as_str(), other.asn),
             ("", 0),
@@ -556,6 +612,42 @@ mod tests {
             ("", "", "DE")
         );
         assert_eq!((day[0].requests, day[0].asn), (2, 64_500));
+    }
+
+    #[tokio::test]
+    async fn an_areas_urls_are_bounded_on_their_own() {
+        let objects = Arc::new(MemoryObjects::default());
+        let mut flusher = Flusher::new(objects.clone(), "a".into());
+        let recorder = Recorder::new();
+        recorder.set_enabled(true);
+        let ask = |area: Area, path: String| {
+            recorder.record(Event {
+                outside: Outside {
+                    area,
+                    path,
+                    status: 200,
+                },
+                ..event("2026-10-30T14:00:10Z", "192.0.2.1", None)
+            });
+        };
+        let now = t("2026-10-30T14:02:00Z");
+        let settings = TrafficSettings::default();
+        for n in 0..MAX_DAY_PATHS + 5 {
+            ask(Area::Ui, format!("/{n}"));
+        }
+        flusher
+            .flush(recorder.drain(), &settings, &geo(), now)
+            .await;
+        ask(Area::Ui, "/one-more".into());
+        ask(Area::AdminApi, "/admin/users".into());
+        flusher
+            .flush(recorder.drain(), &settings, &geo(), now)
+            .await;
+        let day = rows(&objects, "traffic/v1/days/2026-10-30/a.parquet").await;
+        assert_eq!(day.len(), MAX_DAY_PATHS + 2);
+        let other = day.iter().find(|r| r.path == OTHER).unwrap();
+        assert_eq!((other.area.as_str(), other.requests), ("ui", 6));
+        assert!(day.iter().any(|r| r.path == "/admin/users"));
     }
 
     #[tokio::test]

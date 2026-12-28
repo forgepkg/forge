@@ -566,17 +566,24 @@ impl AppState {
     }
 
     /// A group resolver for `principal`, its proxy members read
-    /// [cached only](ProxyRepo::cached_only) when `cached_only` is set.
+    /// [cached only](ProxyRepo::cached_only), and so
+    /// [a few at once](GroupRepo::members_at_once), when `cached_only` is
+    /// set.
     pub fn group_repo(&self, principal: Principal, cached_only: bool) -> GroupRepo {
         let mut factory = self.member_factory();
         factory.cached_only = cached_only;
-        GroupRepo::new(
+        let group = GroupRepo::new(
             self.pool.clone(),
             principal,
             Arc::new(factory),
             self.authz.clone(),
             self.config.groups.max_nesting_depth.max(0) as u32,
-        )
+        );
+        if cached_only {
+            group.members_at_once()
+        } else {
+            group
+        }
     }
 
     /// A fully wired proxy read facade: shared upstream client, local blob

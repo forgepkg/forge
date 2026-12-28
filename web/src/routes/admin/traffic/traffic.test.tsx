@@ -10,7 +10,7 @@ import { renderApp } from '~/test/renderApp'
 /**
  * The traffic screens (`/manage/traffic` and its settings), driven against
  * the real route tree and query hooks:
- *  - the totals and the lists by repository, country, network and client;
+ *  - the totals and the lists by repository, area, URL, country, network and client;
  *    each row narrows the view, the filters are sent and kept in the URL and
  *    removed one by one;
  *  - without a geolocation database, the countries say how to get one;
@@ -42,11 +42,28 @@ const overview: TrafficOverview = {
     { name: 'npm-proxy', requests: 1000, bytes: 4 * 1024 ** 2, clients: 2 },
     { name: '', requests: 234, bytes: 1024 ** 2, clients: 3 },
   ],
+  areas: [
+    { area: 'ui', requests: 120, bytes: 512 * 1024, clients: 2 },
+    { area: 'sign-in-sso', requests: 60, bytes: 1024, clients: 1 },
+    { area: 'sign-in-docker', requests: 40, bytes: 1024, clients: 1 },
+    // Counted before the areas, and an area of a newer Forge.
+    { area: '', requests: 10, bytes: 1024, clients: 1 },
+    { area: 'sign-in-passkey', requests: 4, bytes: 1024, clients: 1 },
+  ],
+  paths: [
+    { path: '/', status: 200, area: 'ui', requests: 100, bytes: 256 * 1024, clients: 2 },
+    { path: '/auth/oidc/callback', status: 303, area: 'sign-in-sso', requests: 60, bytes: 1024, clients: 1 },
+    { path: '/v2/', status: 401, area: 'sign-in-docker', requests: 40, bytes: 1024, clients: 1 },
+  ],
   countries: [
+    { country: 'internal', requests: 910, bytes: 1024, clients: 1 },
     { country: 'DE', requests: 900, bytes: 3 * 1024 ** 2, clients: 1 },
     { country: '', requests: 334, bytes: 2 * 1024 ** 2, clients: 2 },
   ],
-  asns: [{ asn: 3320, org: 'Deutsche Telekom AG', requests: 900, bytes: 3 * 1024 ** 2, clients: 1 }],
+  asns: [
+    { asn: 4294967295, org: 'Internal network', requests: 910, bytes: 1024, clients: 1 },
+    { asn: 3320, org: 'Deutsche Telekom AG', requests: 900, bytes: 3 * 1024 ** 2, clients: 1 },
+  ],
   clients: [
     {
       network: '2001:db8:1:2::/64',
@@ -56,6 +73,7 @@ const overview: TrafficOverview = {
       requests: 900,
       bytes: 3 * 1024 ** 2,
       repositories: ['npm-proxy', ''],
+      areas: ['ui', 'sign-in-sso'],
       days: 2,
       first_day: '2026-10-29',
       last_day: '2026-10-30',
@@ -174,19 +192,40 @@ describe('admin traffic screens', () => {
 
     const repos = screen.getByRole('table', { name: 'Repositories by requests' })
     expect(within(repos).getByRole('link', { name: 'npm-proxy' })).toBeInTheDocument()
-    expect(
-      within(repos).getByRole('link', { name: 'No repository (web UI, APIs, sign-in)' }),
-    ).toBeInTheDocument()
+    expect(within(repos).getAllByRole('link')).toHaveLength(1)
+    const areas = screen.getByRole('table', { name: 'Web UI, APIs and sign-in by requests' })
+    expect(within(areas).getAllByRole('link').map((l) => l.textContent)).toEqual([
+      'Web UI',
+      'Sign-in: single sign-on',
+      'Sign-in: Docker',
+      'No repository (web UI, APIs, sign-in)',
+      'sign-in-passkey',
+    ])
     const countries = screen.getByRole('table', { name: 'Countries by requests' })
     expect(within(countries).getByRole('link', { name: 'Germany' })).toBeInTheDocument()
     expect(within(countries).getByRole('link', { name: 'Unknown' })).toBeInTheDocument()
+    expect(within(countries).getByRole('link', { name: 'Internal' })).toBeInTheDocument()
+    expect(within(countries).queryByText('internal')).toBeNull()
     const asns = screen.getByRole('table', { name: 'Autonomous systems by requests' })
     expect(within(asns).getByRole('link', { name: 'AS3320 Deutsche Telekom AG' })).toBeInTheDocument()
+    expect(within(asns).getByRole('link', { name: 'Internal' })).toBeInTheDocument()
+    const urls = screen.getByRole('table', { name: 'URLs outside the repositories by requests' })
+    expect(
+      within(urls)
+        .getAllByRole('row')
+        .slice(1)
+        .map((r) => within(r).getAllByRole('cell').slice(0, 4).map((c) => c.textContent)),
+    ).toEqual([
+      ['/', '200', 'Web UI', '100'],
+      ['/auth/oidc/callback', '303', 'Sign-in: single sign-on', '60'],
+      ['/v2/', '401', 'Sign-in: Docker', '40'],
+      ['Other URLs', '', '', '24'],
+    ])
     const clients = screen.getByRole('table', { name: 'Top clients' })
     const row = within(clients).getAllByRole('row')[1]
     expect(within(row).getByRole('link', { name: '2001:db8:1:2::/64' })).toBeInTheDocument()
     expect(within(row).getByText('Germany')).toBeInTheDocument()
-    expect(within(row).getByText('npm-proxy, No repository (web UI, APIs, sign-in)')).toBeInTheDocument()
+    expect(within(row).getByText('npm-proxy, Web UI, Sign-in: single sign-on')).toBeInTheDocument()
     const other = within(clients).getAllByRole('row')[2]
     expect(within(other).getByText('Other networks (2)')).toBeInTheDocument()
     expect(within(other).getByText('334')).toBeInTheDocument()
@@ -217,11 +256,53 @@ describe('admin traffic screens', () => {
     await waitFor(() => expect(router.state.location.search).not.toHaveProperty('repository'))
     expect(router.state.location.search).toMatchObject({ country: 'DE' })
 
-    // The requests to no repository and the unknown country are filters too.
+    // An area is a filter too, and so are the requests counted before them.
+    await user.click(screen.getByRole('link', { name: 'Sign-in: single sign-on' }))
+    await waitFor(() => expect(sent('/admin/traffic').some((q) => q.get('area') === 'sign-in-sso')).toBe(true))
+    await user.click(screen.getByRole('button', { name: 'Remove the filter Area: Sign-in: single sign-on' }))
+    await waitFor(() => expect(router.state.location.search).not.toHaveProperty('area'))
     await user.click(screen.getByRole('link', { name: 'No repository (web UI, APIs, sign-in)' }))
-    await waitFor(() => expect(sent('/admin/traffic').some((q) => q.get('repository') === '-')).toBe(true))
+    await waitFor(() => expect(sent('/admin/traffic').some((q) => q.get('area') === '-')).toBe(true))
     await user.click(screen.getByRole('button', { name: 'Clear all' }))
     await waitFor(() => expect(router.state.location.search).not.toHaveProperty('country'))
+    expect(router.state.location.search).not.toHaveProperty('area')
+  })
+
+  it('narrows the view to a URL, a status and the internal networks', async () => {
+    mockApi()
+    const user = userEvent.setup()
+    const router = await renderApp('/manage/traffic')
+    await screen.findByText('1,234')
+
+    await user.click(screen.getByRole('link', { name: '/v2/' }))
+    await user.click(await screen.findByRole('link', { name: '401' }))
+    const asns = screen.getByRole('table', { name: 'Autonomous systems by requests' })
+    await user.click(within(asns).getByRole('link', { name: 'Internal' }))
+    await waitFor(() =>
+      expect(
+        sent('/admin/traffic').some(
+          (q) => q.get('path') === '/v2/' && q.get('status') === '401' && q.get('asn') === '4294967295',
+        ),
+      ).toBe(true),
+    )
+    for (const filter of ['URL: /v2/', 'Status: 401', 'Network: Internal']) {
+      expect(screen.getByRole('button', { name: `Remove the filter ${filter}` })).toBeInTheDocument()
+    }
+    await user.click(screen.getByRole('button', { name: 'Clear all' }))
+    await waitFor(() => expect(router.state.location.search).not.toHaveProperty('status'))
+    expect(router.state.location.search).not.toHaveProperty('path')
+  })
+
+  it('still opens a link to the requests to no repository', async () => {
+    mockApi()
+    await renderApp('/manage/traffic?repository=-')
+    await screen.findByText('1,234')
+    expect(sent('/admin/traffic')[0].get('repository')).toBe('-')
+    expect(
+      screen.getByRole('button', {
+        name: 'Remove the filter Repository: No repository (web UI, APIs, sign-in)',
+      }),
+    ).toBeInTheDocument()
   })
 
   it('says when a range holds more client networks than are summed exactly', async () => {

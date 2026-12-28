@@ -8,6 +8,9 @@
 //!   the login lockout counts it: an IPv6 address by its /64
 //!   ([`client_network`]), the rest of the address dropped before it is
 //!   noted, so that it is neither written nor shown.
+//! * What a request to no repository asked for (the web UI, an API, a way to
+//!   sign in) is told by its path ([`area_of`]), which is counted without
+//!   its query and its secrets ([`counted_path`]).
 //! * The settings ([`TrafficSettings`]) are kept in `forge_setting` under
 //!   [`SETTINGS_KEY`]; every instance follows a change with its next flush,
 //!   and drops what it counted since the last one when it finds recording
@@ -25,12 +28,17 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use forge_core::auth::login_throttle::client_network;
-use forge_traffic::{FlushReport, Traffic, TrafficSettings};
+use forge_traffic::{Area, FlushReport, Traffic, TrafficSettings};
 use sqlx::PgPool;
 use tokio::task::JoinHandle;
 use tracing::Instrument;
 
+use crate::auth::{
+    AUTHORIZATION_SERVER_METADATA_PATH, DISCOVERY_PATH, JWKS_PATH, TOKEN_EXCHANGE_PATH,
+};
 use crate::state::AppState;
+use crate::telemetry::recorded_path;
+use crate::web_ui::is_under;
 
 /// The `forge_setting` key of the [`TrafficSettings`].
 pub const SETTINGS_KEY: &str = "traffic";
@@ -62,6 +70,65 @@ pub fn network_label(ip: IpAddr) -> String {
 /// Note the request's client address: an IPv6 address by its /64 alone.
 pub fn note_client(ip: IpAddr) {
     forge_traffic::note_client(client_network(ip), network_label(ip));
+}
+
+/// What a request for `path` asks for, counted there unless it addresses a
+/// repository. A `/repository/…` or `/v2/…` path is one that led to none
+/// ([`Area::Unresolved`]): the dispatchers note the repository they find.
+pub fn area_of(path: &str) -> Area {
+    let under = |prefix| is_under(path, prefix);
+    match path {
+        "/v2" | "/v2/" | "/v2/token" => Area::SignInDocker,
+        "/auth/login" => Area::SignInPassword,
+        "/auth/me" | "/auth/logout" => Area::AccountApi,
+        AUTHORIZATION_SERVER_METADATA_PATH => Area::SignInCli,
+        DISCOVERY_PATH | JWKS_PATH => Area::Issuer,
+        TOKEN_EXCHANGE_PATH => Area::SignInCi,
+        _ if under("/auth/oidc") => Area::SignInSso,
+        _ if under("/auth/cli-login") || under("/auth/device") => Area::SignInCli,
+        _ if under("/auth/invitations") => Area::SignInInvitation,
+        _ if under("/auth/tokens") || under("/admin/me") => Area::AccountApi,
+        _ if under("/auth") => Area::SignIn,
+        _ if under("/-/npm/v1/oidc") => Area::SignInCi,
+        _ if under("/admin") => Area::AdminApi,
+        _ if under("/browse") => Area::BrowseApi,
+        _ if under("/repository") || under("/api") || under(forge_format_api::IMAGES_MOUNT) => {
+            Area::Unresolved
+        }
+        _ => Area::Ui,
+    }
+}
+
+/// The longest path counted (bytes); a longer one is cut.
+const MAX_PATH_BYTES: usize = 256;
+
+/// `path`, in `area`, as a request to no repository is counted under it: a
+/// command-line login's secret left out ([`recorded_path`]), the web UI's
+/// hashed assets as one, and a repository's address that led to none by the
+/// repository's name alone, as one for all its files.
+pub fn counted_path(area: Area, path: &str) -> String {
+    if area == Area::Ui && path.starts_with("/assets/") {
+        return "/assets/*".into();
+    }
+    if area == Area::Unresolved {
+        for mount in ["/repository/", "/v2/"] {
+            let named = path.strip_prefix(mount).and_then(|r| r.split_once('/'));
+            if let Some((name, _)) = named {
+                return cut(format!("{mount}{name}"), "/*");
+            }
+        }
+    }
+    cut(recorded_path(path).into_owned(), "")
+}
+
+/// `path` cut to [`MAX_PATH_BYTES`], then `rest`.
+fn cut(mut path: String, rest: &str) -> String {
+    if path.len() > MAX_PATH_BYTES {
+        path.truncate(path.floor_char_boundary(MAX_PATH_BYTES));
+        path.push('…');
+    }
+    path.push_str(rest);
+    path
 }
 
 /// The stored [`TrafficSettings`], or the defaults when never saved.
@@ -244,6 +311,11 @@ mod tests {
         traffic.recorder.record(Event {
             at,
             bytes: 10,
+            outside: forge_traffic::Outside {
+                area: Area::Ui,
+                path: "/".into(),
+                status: 200,
+            },
             noted: Noted {
                 client: "192.0.2.1".parse().ok(),
                 network: Some("192.0.2.1".into()),
@@ -343,6 +415,105 @@ mod tests {
         traffic.apply(&on);
         flush_and_prune(&traffic, Some(&on), false, now).await;
         assert_eq!(overview(&traffic, now).await.totals.requests, 0);
+    }
+
+    #[test]
+    fn areas_follow_the_routes() {
+        for (area, paths) in [
+            (
+                Area::Ui,
+                &[
+                    "/",
+                    "/assets/index-1.js",
+                    "/manage/repositories",
+                    "/login",
+                    "/device",
+                    "/administrator",
+                    "/.well-known/security.txt",
+                ][..],
+            ),
+            (Area::AdminApi, &["/admin/repositories", "/admin/traffic"]),
+            (Area::BrowseApi, &["/browse/repos"]),
+            (
+                Area::AccountApi,
+                &[
+                    "/admin/me",
+                    "/admin/me/tokens/7",
+                    "/auth/me",
+                    "/auth/logout",
+                    "/auth/tokens",
+                ],
+            ),
+            (Area::SignIn, &["/auth/login-options", "/auth/identify"]),
+            (Area::SignInPassword, &["/auth/login"]),
+            (
+                Area::SignInSso,
+                &["/auth/oidc/login", "/auth/oidc/callback"],
+            ),
+            (
+                Area::SignInCli,
+                &[
+                    "/auth/cli-login/s3cret",
+                    "/auth/device/code",
+                    "/auth/device/token",
+                    "/.well-known/oauth-authorization-server",
+                ],
+            ),
+            (Area::SignInDocker, &["/v2", "/v2/", "/v2/token"]),
+            (
+                Area::SignInCi,
+                &[
+                    "/api/v2/token",
+                    "/-/npm/v1/oidc/token/exchange/package/left-pad",
+                ],
+            ),
+            (Area::SignInInvitation, &["/auth/invitations/accept"]),
+            (
+                Area::Issuer,
+                &[
+                    "/.well-known/openid-configuration",
+                    "/.well-known/jwks.json",
+                ],
+            ),
+            (
+                Area::Unresolved,
+                &["/repository/gone/x", "/v2/gone/app/manifests/1", "/api/x"],
+            ),
+        ] {
+            for path in paths {
+                assert_eq!(area_of(path), area, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn counted_paths_hold_no_secret_and_stay_few() {
+        for (path, counted) in [
+            ("/", "/"),
+            ("/manage/users/7", "/manage/users/7"),
+            ("/assets/index-Bx81.js", "/assets/*"),
+            ("/cli-login/s3cret", "/cli-login/{secret}"),
+            ("/auth/cli-login/s3cret", "/auth/cli-login/{secret}"),
+            (
+                "/browse/packages/npm/left-pad",
+                "/browse/packages/npm/left-pad",
+            ),
+            ("/repository/gone", "/repository/gone"),
+            (
+                "/repository/gone/left-pad/-/left-pad-1.tgz",
+                "/repository/gone/*",
+            ),
+            ("/repository/gone/-/user/token/s3cret", "/repository/gone/*"),
+            ("/v2/gone/app/manifests/1", "/v2/gone/*"),
+            ("/v2/_catalog", "/v2/_catalog"),
+            ("/api/x", "/api/x"),
+        ] {
+            assert_eq!(counted_path(area_of(path), path), counted, "{path}");
+        }
+        let long = format!("/{}", "ä".repeat(500));
+        let counted = counted_path(Area::Ui, &long);
+        assert!(counted.len() <= MAX_PATH_BYTES + '…'.len_utf8());
+        assert!(counted.ends_with("ä…"), "{counted}");
     }
 
     #[test]

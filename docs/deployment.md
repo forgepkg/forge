@@ -1596,15 +1596,55 @@ company a network belongs to) of the clients. Every list narrows the view:
 open a repository to see where its requests came from, or a country, a
 network or a client to see what it used. Health probes are not counted.
 
-Each instance counts its requests in memory, by day (UTC), repository and
-client network, and writes them to Forge's bucket once a minute, as one
+Requests to no repository are listed by what they asked for, their *area*:
+
+| Area | `area` | Requests |
+| --- | --- | --- |
+| Web UI | `ui` | The web UI's pages and their files. |
+| Admin API | `api-admin` | `/admin/*`, from the admin screens and from scripts. |
+| Browse API | `api-browse` | `/browse/*`, from the pages that show repositories. |
+| Account API | `api-account` | A user's own session (`/auth/me`, sign-out) and API tokens (`/admin/me/*`, `/auth/tokens`). |
+| Sign-in: login page | `sign-in` | What the login page asks before a way to sign in is chosen. |
+| Sign-in: password | `sign-in-password` | Passwords entered on the login page (`/auth/login`), wrong ones included. |
+| Sign-in: single sign-on | `sign-in-sso` | The way to an OpenID Connect provider and back (`/auth/oidc/*`): two requests for a sign-in. |
+| Sign-in: command line | `sign-in-cli` | The browser's approval of npm's web login, and the device codes of the command-line helpers, their polls included. |
+| Sign-in: Docker | `sign-in-docker` | `/v2/` and `/v2/token`, which a Docker client asks before it pulls or pushes. |
+| Sign-in: CI | `sign-in-ci` | A CI job's token exchanged for an API key ([trusted publishing](trusted-publishing.md)). |
+| Sign-in: invitation | `sign-in-invitation` | Invitations opened and accepted. |
+| OIDC issuer | `oidc-issuer` | Forge's own discovery document and keys, which identity providers read. |
+| Unknown repository or refused | `unresolved` | A repository's address that led to none: no repository has the name, or the credentials were refused before it was looked up. |
+
+A package client sends its credentials with every request, so they count to
+the repository it uses, not as sign-ins.
+
+These requests are also listed by URL and the status they were answered
+with. A URL is its path alone:
+
+- the query is dropped (it holds search terms and an identity provider's
+  codes), and so is the secret in the address of a command-line sign-in;
+- the web UI's asset files count as one, `/assets/*`;
+- an address of an unknown or refused repository is cut after the
+  repository's name (`/repository/<name>/*`, `/v2/<name>/*`).
+
+An instance tells 1,000 URLs of an area apart a day and counts further ones
+as `other`, so a scanner that tries random addresses does not crowd out the
+rest. The list holds the 50 URLs with the most requests; narrow the view to
+an area, a status or a client to see others.
+
+Requests counted before Forge 2.3 have neither area nor URL: they stay
+together as **No repository** until they expire.
+
+Each instance counts its requests in memory, by day (UTC), repository (or
+URL and status) and client network, and writes them to Forge's bucket once a minute, as one
 Parquet file per instance and day:
-`traffic/v1/days/<date>/<instance>.parquet`, a row per repository and
+`traffic/v1/days/<date>/<instance>.parquet`, a row per repository or URL and
 client with its country, autonomous system, requests and bytes sent. Every
 instance writes files of its own, so the page reads the files of all of
 them from the bucket and sums them: it needs no Redis and no call between
 instances. The files are plain Parquet, so DuckDB, pandas or Spark read them
-too.
+too. Files written before Forge 2.3 have no `area`, `path` and `status`
+columns: to read them together with newer ones in DuckDB, pass
+`union_by_name = true`.
 
 Requests and client addresses are recorded unless an administrator turns
 them off. What is recorded and how long it is kept (14 days by default) is
@@ -1649,6 +1689,13 @@ keeps them in its bucket, as `traffic/v1/geoip/country.mmdb` and
 again within ten minutes of a change. A client is located when its row of
 the day is first written; days written before a database was there stay
 unknown.
+
+Clients on internal networks are shown as **Internal**, since no database
+knows where they are: private addresses (`10.0.0.0/8`, `172.16.0.0/12`,
+`192.168.0.0/16`, `fc00::/7`), the shared address space used inside clusters
+and VPNs (`100.64.0.0/10`), link-local and loopback addresses. The files have
+them as the country `internal` and the autonomous system 4294967295, which is
+never assigned. A database of your own that knows such a network wins.
 
 - **Downloaded by Forge.** Create a free MaxMind account and a license key
   at [maxmind.com](https://www.maxmind.com/en/geolite2/signup) and enter
