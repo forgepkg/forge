@@ -23,7 +23,8 @@ import { RetentionBadge } from './RetentionBadge'
  * `published_at` is when the version reached Forge. On a proxy that is when
  * Forge first downloaded it from the upstream, not when it was published
  * there (and unknown for versions not downloaded yet), so the column is
- * labelled "Cached" for a proxy repository.
+ * labelled "Cached" for a proxy repository, and says both for a group, whose
+ * versions come from either.
  *
  * An npm package's versions also show the dist-tags that point at them and
  * whether they are deprecated (the message in the badge's title).
@@ -72,6 +73,10 @@ export function VersionTable({
         {repoKind === 'proxy' ? (
           <TableHeader hint="When Forge first downloaded this version from the upstream">
             Cached
+          </TableHeader>
+        ) : repoKind === 'group' ? (
+          <TableHeader hint="When this version was published to a hosted member, or first downloaded from the upstream by a proxy member">
+            Published / cached
           </TableHeader>
         ) : (
           <TableHeader>Published</TableHeader>

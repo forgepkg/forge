@@ -486,6 +486,16 @@ describe('PackageDetail', () => {
     expect(screen.queryByRole('columnheader', { name: 'Published' })).toBeNull()
   })
 
+  it('labels the time column for both kinds of members on a group', async () => {
+    mockApi(() => jsonResponse({ ...proxyDetail, repo_kind: 'group' }))
+
+    await renderDetail('/packages/proxy/newtonsoft.json')
+
+    expect(
+      await screen.findByRole('columnheader', { name: 'Published / cached' }),
+    ).toBeInTheDocument()
+  })
+
   it('labels the time column "Published" on a hosted repository', async () => {
     mockApi(() =>
       jsonResponse({

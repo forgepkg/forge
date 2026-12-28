@@ -123,10 +123,11 @@ export interface DetailVersion {
   size: number | null
   /**
    * When the version reached Forge (`component.created_at`), if known: the
-   * push time on a hosted repository, the first download on a proxy.
+   * push time on a hosted repository, the first download on a proxy; through
+   * a group, that of the member serving the version.
    */
   published_at: string | null
-  /** Proxy package-delay status (`null` for hosted / group versions). */
+  /** Proxy package-delay status (`null` for a version from a hosted repository). */
   delay_status: DelayStatus | null
   /** When a delayed proxy version becomes available (`first_seen + delay`). */
   delayed_until?: string | null
