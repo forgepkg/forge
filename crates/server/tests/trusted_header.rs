@@ -570,6 +570,139 @@ async fn a_bearer_token_of_the_requests_own_wins_over_the_headers() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
+/// On `/v2` too (#610): a Bearer that is no registry token is the request's
+/// own credential. A live API token runs as its account, and one that is
+/// refused is a 401 with the registry's challenge and error body, never the
+/// account the headers name, nor a use of it.
+#[tokio::test]
+async fn a_bearer_of_the_requests_own_wins_over_the_headers_on_the_registry() {
+    let srv = proxied().await;
+    let realm = create_realm(&srv, false).await;
+    let n = common::unique();
+    // The network's account reads every repository, the token's account none.
+    let office = format!("office{n}@example.com");
+    let office_id = create_account(&srv, &realm, &office, "reader").await;
+    let ci = format!("ci{n}@example.com");
+    let ci_id = create_account(&srv, &realm, &ci, "roles_only").await;
+    let (u, p) = srv.admin_basic();
+    let repo = format!("docker{n}");
+    let resp = srv
+        .client()
+        .post(format!("{}/admin/repositories", srv.base_url))
+        .basic_auth(&u, Some(&p))
+        .json(&json!({"name": repo, "kind": "hosted", "format": "docker"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let token: Value = srv
+        .client()
+        .post(format!("{}/admin/users/{ci_id}/tokens", srv.base_url))
+        .basic_auth(&u, Some(&p))
+        .json(&json!({"name": "ci"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (token_id, token) = (
+        token["id"].as_i64().unwrap(),
+        token["token"].as_str().unwrap(),
+    );
+    let office_says = |path: &str| {
+        realm.named(
+            srv.client().get(format!("{}/v2/{path}", srv.base_url)),
+            &office,
+        )
+    };
+    let manifest = format!("{repo}/app/manifests/1");
+    let send = |rb: RequestBuilder| async move {
+        let resp = rb.send().await.unwrap();
+        let status = resp.status();
+        let challenge = resp
+            .headers()
+            .get("www-authenticate")
+            .map(|v| v.to_str().unwrap().to_string())
+            .unwrap_or_default();
+        let body: Value = resp.json().await.unwrap();
+        (status, challenge, body)
+    };
+
+    // No Bearer: the request runs as the network's account, which may read
+    // the repository, and so learns that the image does not exist.
+    let (status, _, body) = send(office_says(&manifest)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["errors"][0]["code"], json!("MANIFEST_UNKNOWN"));
+    assert!(used(&srv, office_id).await, "the headers alone");
+    forget_use(&srv, office_id).await;
+
+    // A live API token: signed in as its account, which may not read it.
+    let (status, _, body) = send(office_says("").bearer_auth(token)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _, body) = send(office_says(&manifest).bearer_auth(token)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["errors"][0]["code"], json!("DENIED"));
+    assert!(!used(&srv, office_id).await, "a live API token");
+
+    // A registry token, whole and mangled into something else.
+    let resp = office_says("token")
+        .query(&[("service", "test.local")])
+        .basic_auth(&ci, Some(token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let registry: Value = resp.json().await.unwrap();
+    let registry = registry["token"].as_str().unwrap();
+    let (status, _, body) = send(office_says("").bearer_auth(registry)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mangled = registry.rsplit_once('.').unwrap().0;
+
+    let resp = srv
+        .client()
+        .delete(format!("{}/admin/tokens/{token_id}", srv.base_url))
+        .basic_auth(&u, Some(&p))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.status());
+
+    for (what, bearer) in [
+        ("an unknown token", "not-a-token"),
+        ("a revoked token", token),
+        ("a mangled registry token", mangled),
+    ] {
+        for path in ["", "token", manifest.as_str()] {
+            let (status, challenge, body) = send(office_says(path).bearer_auth(bearer)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{what}, {path:?}: {body}");
+            assert_eq!(body["errors"][0]["code"], json!("UNAUTHORIZED"), "{what}");
+            assert_eq!(
+                body["errors"][0]["message"],
+                json!("invalid credentials"),
+                "{what}"
+            );
+            assert!(
+                challenge.starts_with("Bearer realm=\"http://test.local/v2/token\"")
+                    && challenge.contains("error=\"invalid_token\""),
+                "{what}: {challenge}"
+            );
+        }
+        assert!(!used(&srv, office_id).await, "{what}");
+    }
+
+    // Without the headers nothing named a caller to mistake the token for:
+    // the request goes on without credentials, challenged as such.
+    let plain = srv.client().get(format!("{}/v2/", srv.base_url));
+    let (status, challenge, body) = send(plain.bearer_auth("not-a-token")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        body["errors"][0]["message"],
+        json!("authentication required")
+    );
+    assert!(!challenge.contains("error="), "{challenge}");
+}
+
 /// Headers the realm refuses name nobody (#573), here those of a
 /// deactivated network account, the way an administrator cuts a network
 /// off: the request's own credentials that only their handler reads — npm's

@@ -1012,3 +1012,104 @@ async fn issuer_wide_rule_reads_and_only_pinned_rules_or_publishers_write() {
         201
     );
 }
+
+/// Behind a trusted-header realm's proxy, a CI token or workload key sent as
+/// a Bearer to `/v2` stays the workload the middleware read it as (#610).
+#[tokio::test]
+async fn a_workloads_bearer_wins_over_the_proxys_headers_on_the_registry() {
+    const SECRET: &str = "the-proxys-secret-0123456789abcdef";
+    let (issuer, signer) = issuer().await;
+    let srv = common::start_with(
+        common::pool().await,
+        common::ServerOpts {
+            auth_extra: Some(r#"trusted_proxy_cidrs = ["127.0.0.1"]"#.into()),
+            server_extra: Some(r#"allowed_hosts = ["127.0.0.1"]"#.into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let (admin, password) = srv.admin_basic();
+    let client = srv.client();
+    let n = common::unique();
+    let create = |path: &str, body: Value| {
+        let request = client
+            .post(format!("{}/admin/{path}", srv.base_url))
+            .basic_auth(&admin, Some(&password))
+            .json(&body);
+        async move {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), 201, "{}", response.text().await.unwrap());
+        }
+    };
+    let repo = format!("proxied-wif-{n}");
+    create(
+        "repositories",
+        json!({"name": repo, "kind": "hosted", "format": "docker"}),
+    )
+    .await;
+    create(
+        "realms",
+        json!({
+            "kind": "workload_identity",
+            "name": format!("proxied-wif-{n}"),
+            "config": {
+                "issuer": issuer.uri(),
+                "allow_http_issuer": true,
+                "allowed_audiences": ["https://forge.example.com"],
+                "rules": [{
+                    "role": "reader",
+                    "conditions": [
+                        {"claim": "repository_id", "any_of": ["1001"]},
+                        {"claim": "repository_owner_id", "any_of": ["2001"]}
+                    ]
+                }]
+            }
+        }),
+    )
+    .await;
+    let proxy = format!("proxy-{n}");
+    let (user_header, secret_header) = (format!("X-User-{n}"), format!("X-Proxy-Secret-{n}"));
+    create(
+        "realms",
+        json!({
+            "kind": "trusted_header",
+            "name": proxy,
+            "config": {
+                "username_header": user_header,
+                "secret_header": secret_header,
+                "secret": SECRET,
+            }
+        }),
+    )
+    .await;
+    // The network's account reads nothing: only the workload may.
+    let office = format!("office{n}@example.com");
+    create(
+        "users",
+        json!({"username": office, "realm": proxy, "role": "roles_only"}),
+    )
+    .await;
+
+    let token = signer.sign(&claims(&issuer.uri(), "1001"));
+    let key = exchange_workload_key(&srv, signer.sign(&claims(&issuer.uri(), "1001"))).await;
+    let office_says = |path: &str| {
+        client
+            .get(format!("{}/v2/{path}", srv.base_url))
+            .header(&secret_header, SECRET)
+            .header(&user_header, &office)
+    };
+    let manifest = format!("{repo}/app/manifests/1");
+    assert_eq!(office_says(&manifest).send().await.unwrap().status(), 401);
+    for (what, bearer) in [("CI token", &token), ("workload key", &key)] {
+        let response = office_says("").bearer_auth(bearer).send().await.unwrap();
+        assert_eq!(response.status(), 200, "{what}");
+        let response = office_says(&manifest)
+            .bearer_auth(bearer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404, "{what}");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["errors"][0]["code"], "MANIFEST_UNKNOWN", "{what}");
+    }
+}

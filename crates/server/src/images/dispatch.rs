@@ -27,6 +27,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
+use forge_core::auth::principal::AuthMethod;
+use forge_core::auth::token::{check_token, TokenCheck};
 use forge_core::auth::Principal;
 use forge_core::authz::Level;
 use forge_db::model::{RepoKind, Repository};
@@ -66,7 +68,8 @@ pub const PASSED_RESPONSE_HEADERS: &[&str] = &[
 
 impl Registry {
     /// Answer one `/v2` request. `principal` is what the authentication
-    /// middleware resolved (registry Bearer tokens are resolved here).
+    /// middleware resolved (registry Bearer tokens are resolved here, and
+    /// API tokens sent as a Bearer beside a trusted-header realm's headers).
     pub async fn handle(&self, principal: Principal, req: Request<Body>) -> Response {
         let mut response = match self.route(principal, req).await {
             Ok(response) => response,
@@ -111,10 +114,10 @@ impl Registry {
         };
         let site = self.site(request_host(&req)).await?;
         let caller = self.caller(principal.clone(), req.headers(), &site).await;
-        // A registry token's principal in the place of the account the
-        // proxy's headers named, or a token refused: the request is no use
-        // of that account. A token that names nobody leaves the request to
-        // run as it.
+        // The principal of a registry or API token in the place of the
+        // account the proxy's headers named, or a token refused: the request
+        // is no use of that account. A registry token that names nobody
+        // leaves the request to run as it.
         if !matches!(&caller, Ok(caller) if caller.principal == principal) {
             crate::middleware::principal::NamedAccountUse::replaced_in(&req);
         }
@@ -281,7 +284,10 @@ impl Registry {
     }
 
     /// The effective caller: a registry Bearer token's principal, else the
-    /// middleware's.
+    /// middleware's. Any other Bearer beside an account the headers of a
+    /// trusted-header realm's proxy named is the request's own credential,
+    /// which wins over the headers as on `/repository` (#555, #610): an API
+    /// token's principal, or a refusal.
     async fn caller(
         &self,
         principal: Principal,
@@ -295,8 +301,21 @@ impl Registry {
             });
         };
         if !token::looks_like_registry_token(bearer) {
-            // Another bearer (a workload identity token the middleware has
-            // already resolved, or nothing it knows).
+            // A workload identity token the middleware has already resolved
+            // keeps its principal, and one nothing knows leaves a request
+            // nobody named without credentials.
+            let named_by_headers = matches!(
+                principal,
+                Principal::User {
+                    method: AuthMethod::TrustedHeader,
+                    ..
+                }
+            );
+            let principal = if named_by_headers {
+                self.api_token_principal(bearer, site).await?
+            } else {
+                principal
+            };
             return Ok(Caller {
                 principal,
                 claims: None,
@@ -319,6 +338,24 @@ impl Registry {
             principal,
             claims: Some(claims),
         })
+    }
+
+    /// The principal of an API token sent as a Bearer. An unknown or unusable
+    /// one is refused with the registry's challenge.
+    async fn api_token_principal(&self, bearer: &str, site: &Site) -> ImgResult<Principal> {
+        match check_token(&self.inner.pool, bearer).await {
+            Ok(TokenCheck::Live(user)) => Ok(Principal::from_user(user)),
+            Ok(TokenCheck::Unusable | TokenCheck::Unknown) => {
+                Err(Failure::new(ImageError::InvalidCredentials).with_header(
+                    header::WWW_AUTHENTICATE,
+                    site.challenge(None, Some("invalid_token")),
+                ))
+            }
+            // `check_token` logged the database's error.
+            Err(_) => Err(Failure::unavailable(
+                "authentication temporarily unavailable",
+            )),
+        }
     }
 
     /// Re-read what a token's principal rests on: a user's account must still
