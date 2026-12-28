@@ -107,7 +107,13 @@ impl Registry {
         // The host's own endpoints; anything else is the format's to split.
         let path = match rest.as_str() {
             "" | "/" | "/token" | "/_catalog" => None,
-            _ => Some(self.spec().image_path(req.method().as_str(), &rest)?),
+            _ => {
+                let query = req.uri().query().unwrap_or_default();
+                Some(
+                    self.spec()
+                        .image_path(req.method().as_str(), &rest, query)?,
+                )
+            }
         };
         let site = self.site(request_host(&req)).await?;
         let caller = self.caller(principal.clone(), req.headers(), &site).await;
@@ -148,6 +154,7 @@ impl Registry {
     ) -> ImgResult<Response> {
         let name = path.name;
         let permission = path.permission;
+        let source = path.source.as_deref();
         let action = rbac(permission);
         let target = match self.resolve(&site, &name).await? {
             Some(target) => target,
@@ -157,18 +164,25 @@ impl Registry {
                 if self.inner.authz.is_global_admin(&caller.principal).await {
                     return Err(Failure::new(ImageError::NameUnknown { name }));
                 }
-                return Err(self.refusal(&caller, &site, &name, permission, Decision::Deny));
+                return Err(self.refusal(
+                    &caller,
+                    &site,
+                    &name,
+                    permission,
+                    source,
+                    Decision::Deny,
+                ));
             }
         };
         let write_target = if action == Level::Read {
             let decision = self.decide(&caller, &target, Level::Read).await;
             if decision != Decision::Allow {
-                return Err(self.refusal(&caller, &site, &name, permission, decision));
+                return Err(self.refusal(&caller, &site, &name, permission, source, decision));
             }
             None
         } else {
             Some(
-                self.write_target(&caller, &site, &target, permission)
+                self.write_target(&caller, &site, &target, permission, source)
                     .await?,
             )
         };
@@ -506,10 +520,18 @@ impl Registry {
         site: &Site,
         target: &Target,
         permission: Permission,
+        source: Option<&str>,
     ) -> ImgResult<Target> {
         let action = rbac(permission);
         if !mutation_credential(&caller.principal) {
-            return Err(self.refusal(caller, site, &target.name, permission, Decision::Deny));
+            return Err(self.refusal(
+                caller,
+                site,
+                &target.name,
+                permission,
+                source,
+                Decision::Deny,
+            ));
         }
         let landing = match target.repo.kind() {
             RepoKind::Hosted => target.clone(),
@@ -526,6 +548,7 @@ impl Registry {
                         site,
                         &target.name,
                         Permission::Read,
+                        source,
                         decision,
                     ));
                 }
@@ -566,7 +589,7 @@ impl Registry {
             Decision::Deny
         };
         if decision != Decision::Allow {
-            return Err(self.refusal(caller, site, &target.name, permission, decision));
+            return Err(self.refusal(caller, site, &target.name, permission, source, decision));
         }
         Ok(landing)
     }
@@ -595,26 +618,28 @@ impl Registry {
     /// own (anonymous, or an ambient session or trusted-header account) is
     /// challenged for a hidden image instead: containerd, and so Kubernetes,
     /// sends its credentials only after a 401, and the image may be its
-    /// credentials' to pull (#787).
+    /// credentials' to pull (#787). `source`: the image a push mounts a blob
+    /// from ([`ImagePath::source`]), which a challenge names too.
     pub(crate) fn refusal(
         &self,
         caller: &Caller,
         site: &Site,
         name: &str,
         permission: Permission,
+        source: Option<&str>,
         decision: Decision,
     ) -> Failure {
         let authenticated = mutation_credential(&caller.principal);
         let error = caller.claims.as_ref().map(|_| "insufficient_scope");
         match decision {
             Decision::Hidden if !authenticated && caller.claims.is_none() => {
-                challenge(site, name, permission, None)
+                challenge(site, name, permission, source, None)
             }
             Decision::Hidden => Failure::new(ImageError::NameUnknown {
                 name: name.to_string(),
             }),
-            Decision::NeedsScope => challenge(site, name, permission, error),
-            Decision::Deny if !authenticated => challenge(site, name, permission, error),
+            Decision::NeedsScope => challenge(site, name, permission, source, error),
+            Decision::Deny if !authenticated => challenge(site, name, permission, source, error),
             _ => Failure::new(ImageError::Denied {
                 name: name.to_string(),
                 permission,
@@ -644,9 +669,25 @@ impl Registry {
     }
 }
 
-/// A challenge for a token with the scope `permission` on `name`.
-fn challenge(site: &Site, name: &str, permission: Permission, error: Option<&str>) -> Failure {
-    let scope = format!("repository:{name}:{}", scope_actions(permission));
+/// A challenge for a token with the scope `permission` on `name` and, for a
+/// push that mounts a blob from the image `source`, a pull of that one. Both
+/// in one challenge: a client that keeps one token per registry (the .NET
+/// SDK) would lose the push for a token of the source alone, and one that
+/// asks for no more than the challenge says would never get to mount.
+pub(crate) fn challenge(
+    site: &Site,
+    name: &str,
+    permission: Permission,
+    source: Option<&str>,
+    error: Option<&str>,
+) -> Failure {
+    let mut scope = format!("repository:{name}:{}", scope_actions(permission));
+    if let Some(source) = source {
+        scope.push_str(&format!(
+            " repository:{source}:{}",
+            scope_actions(Permission::Read)
+        ));
+    }
     Failure::new(ImageError::AuthenticationRequired {
         scope: Some((name.to_string(), permission)),
     })
@@ -894,7 +935,15 @@ impl Conversation<'_> {
                     Some(mount) => Some((self.digest(&mount.digest)?, mount.from.as_deref())),
                     None => None,
                 };
-                ImageAnswer::Started(reg.start_upload(ctx, landing, mount).await.map_err(error))
+                match reg.start_upload(ctx, landing, mount).await {
+                    // The host's own answer: the challenge is its header.
+                    Err(failure)
+                        if matches!(failure.error, ImageError::AuthenticationRequired { .. }) =>
+                    {
+                        return Err(reg.failure_response(failure))
+                    }
+                    started => ImageAnswer::Started(started.map_err(error)),
+                }
             }
             ImageQuery::UploadStatus(id) => {
                 ImageAnswer::Upload(reg.upload_status(landing, id).await.map_err(error))

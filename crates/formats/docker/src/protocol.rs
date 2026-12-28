@@ -54,6 +54,18 @@ fn endpoint(req: &Request) -> Option<(&ImageName, Endpoint)> {
     Some((image, endpoint))
 }
 
+/// The other image the start of an upload into `name` reads: the one its
+/// query asks to mount a blob from.
+pub fn mount_source(query: &str, name: &str) -> Option<String> {
+    let param = |wanted: &str| {
+        url::form_urlencoded::parse(query.as_bytes())
+            .find(|(key, _)| key == wanted)
+            .map(|(_, value)| value.into_owned())
+    };
+    param("mount")?;
+    param("from").filter(|from| from != name && reference::valid_name(from))
+}
+
 fn respond(error: OciError) -> Action {
     Action::Respond(error.into_response())
 }

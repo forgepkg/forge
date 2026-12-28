@@ -70,6 +70,12 @@ pub struct ImagePath {
     pub endpoint: String,
     /// What the request needs.
     pub permission: Permission,
+    /// The name, as the client wrote it, of another image a push would
+    /// like to read: the one it asks to mount a blob from
+    /// ([`Mount::from`]). The host's challenge for a registry token names
+    /// it too, so that the client's next token covers both; a push whose
+    /// caller may not read it goes on without.
+    pub source: Option<String>,
 }
 
 /// The image a request to an images format is for ([`Request::image`]):

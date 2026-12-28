@@ -289,9 +289,10 @@ pub trait FormatSpec: Send + Sync + 'static {
     /// client wrote and the endpoint, with what the request needs. The host
     /// resolves the name and authorizes the request with it before
     /// [`Self::handle`]; an error is answered with [`Self::image_error`].
-    /// The default knows no endpoint.
-    fn image_path(&self, method: &str, path: &str) -> Result<ImagePath, ImageError> {
-        let _ = (method, path);
+    /// `query` is the request's raw query string, without its `?`. The
+    /// default knows no endpoint.
+    fn image_path(&self, method: &str, path: &str, query: &str) -> Result<ImagePath, ImageError> {
+        let _ = (method, path, query);
         Err(ImageError::NotAnEndpoint)
     }
 
