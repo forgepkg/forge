@@ -218,6 +218,9 @@ pub const IMMUTABLE_TAGS_KEY: &str = "immutable_tags";
 /// `repository.config` key of [`Repository::latest_mutable`].
 pub const LATEST_MUTABLE_KEY: &str = "latest_mutable";
 
+/// `repository.config` key of [`Repository::mutable_tags`].
+pub const MUTABLE_TAGS_KEY: &str = "mutable_tags";
+
 /// `repository.config` key of [`Repository::writable_member_id`].
 pub const WRITABLE_MEMBER_ID_KEY: &str = "writable_member_id";
 
@@ -252,6 +255,23 @@ impl Repository {
             .get(LATEST_MUTABLE_KEY)
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
+    }
+
+    /// Hosted docker option (`config.mutable_tags`, default none): with
+    /// immutable tags, the tags that may still be moved, as patterns
+    /// (`10.*`, `team/*:*`).
+    pub fn mutable_tags(&self) -> Vec<String> {
+        self.config
+            .get(MUTABLE_TAGS_KEY)
+            .and_then(|v| v.as_array())
+            .map(|patterns| {
+                patterns
+                    .iter()
+                    .filter_map(|p| p.as_str())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Hosted option (`config.max_upload_bytes`): the largest package push

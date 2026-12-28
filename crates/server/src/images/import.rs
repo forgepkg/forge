@@ -55,7 +55,7 @@ use super::digest::ContentDigest;
 use super::dispatch::Target;
 use super::proxy::{content_type, read_limited, Upstream};
 use super::push::{require_linked, StoreOutcome, TagChange};
-use super::{is_upstream_read_error, upstream_body_reader, Failure, ImgResult, Registry};
+use super::{is_upstream_read_error, mutable, upstream_body_reader, Failure, ImgResult, Registry};
 
 /// How deep indexes may nest below the copied manifest.
 const MAX_DEPTH: usize = 4;
@@ -260,7 +260,7 @@ impl Registry {
         let existing = oci_dao::find_tag(pool, repo.id, image, tag)
             .await?
             .map(|tagged| tagged.manifest.digest);
-        let may_move = !repo.immutable_tags() || (tag == "latest" && repo.latest_mutable());
+        let may_move = mutable::may_move(repo, image, tag);
         // With the digest the source listed, an unchanged tag (and any dry
         // run) is decided without fetching anything.
         if let Some(expected) = expected {

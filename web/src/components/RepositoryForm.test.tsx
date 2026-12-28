@@ -176,6 +176,7 @@ describe('RepositoryForm', () => {
       host: null,
       immutable_tags: false,
       latest_mutable: false,
+      mutable_tags: [],
       writable_member: null,
       max_upload_bytes: null,
       deployment_policy: 'disable_redeploy',
@@ -317,6 +318,7 @@ describe('RepositoryForm', () => {
       host: null,
       immutable_tags: false,
       latest_mutable: false,
+      mutable_tags: [],
       writable_member: null,
       max_upload_bytes: null,
     }
@@ -395,6 +397,7 @@ const storedProxy: RepoView = {
   host: null,
   immutable_tags: false,
   latest_mutable: false,
+  mutable_tags: [],
   writable_member: null,
   max_upload_bytes: null,
 }
@@ -727,7 +730,13 @@ describe('repository update body (M2)', () => {
 })
 
 /** The docker options an untouched NuGet body must never carry. */
-const DOCKER_FIELDS = ['host', 'immutable_tags', 'latest_mutable', 'writable_member']
+const DOCKER_FIELDS = [
+  'host',
+  'immutable_tags',
+  'latest_mutable',
+  'mutable_tags',
+  'writable_member',
+]
 
 function renderCreate() {
   const onSubmit = vi.fn()
@@ -813,6 +822,29 @@ describe('docker repositories: create', () => {
       immutable_tags: false,
       latest_mutable: false,
     })
+  })
+
+  it('other tags may move only with immutable tags', async () => {
+    const user = userEvent.setup()
+    const onSubmit = renderCreate()
+
+    await user.selectOptions(screen.getByLabelText('Format'), 'docker')
+    await user.type(screen.getByLabelText('Name'), 'docker-hosted')
+    const others = screen.getByLabelText('Allow moving other tags')
+    expect(others).toBeDisabled()
+    await user.click(screen.getByLabelText(/Immutable tags/))
+    // One per line or comma separated; the comma of a `{a,b}` is the glob's.
+    await user.type(others, '10.*, team/*:*\n{{11,12}.0')
+    await create(user)
+    expect(toCreateBody(lastValues(onSubmit))).toMatchObject({
+      immutable_tags: true,
+      mutable_tags: ['10.*', 'team/*:*', '{11,12}.0'],
+    })
+
+    await user.click(screen.getByLabelText(/Immutable tags/))
+    expect(others).toBeDisabled()
+    await create(user)
+    expect(toCreateBody(lastValues(onSubmit))).not.toHaveProperty('mutable_tags')
   })
 
   it('docker proxy: registry URL placeholder, no package delay, no empty host', async () => {
@@ -924,6 +956,7 @@ const storedDocker: RepoView = {
   host: 'docker.example.com',
   immutable_tags: false,
   latest_mutable: false,
+  mutable_tags: [],
 }
 
 describe('docker repositories: update body', () => {
@@ -972,6 +1005,33 @@ describe('docker repositories: update body', () => {
     expect(
       toUpdateBody({ ...lastValues(onSubmit), immutable_tags: false }, immutable),
     ).toEqual({ immutable_tags: false, latest_mutable: false })
+  })
+
+  it('shows the tags that may move and sends the list when it changed', async () => {
+    const user = userEvent.setup()
+    const stored = { ...storedDocker, immutable_tags: true, mutable_tags: ['{10,11}.0', 'team/*:*'] }
+    expect(repositoryFacts(stored)).toContain('2 tag patterns may move')
+    expect(repositoryFacts({ ...stored, mutable_tags: ['10.*'] })).toContain('may move: 10.*')
+    const onSubmit = renderEdit(stored)
+    const others = screen.getByLabelText('Allow moving other tags')
+    expect(others).toHaveValue('{10,11}.0\nteam/*:*')
+    await save(user)
+    expect(toUpdateBody(lastValues(onSubmit), stored)).toEqual({})
+
+    await user.type(others, '\nedge')
+    await save(user)
+    expect(toUpdateBody(lastValues(onSubmit), stored)).toEqual({
+      mutable_tags: ['{10,11}.0', 'team/*:*', 'edge'],
+    })
+
+    await user.clear(others)
+    await save(user)
+    expect(toUpdateBody(lastValues(onSubmit), stored)).toEqual({ mutable_tags: [] })
+
+    // Tags that all move need no exceptions.
+    expect(
+      toUpdateBody({ ...lastValues(onSubmit), immutable_tags: false }, stored),
+    ).toEqual({ immutable_tags: false, mutable_tags: [] })
   })
 
   it('a docker group sets and clears its writable member', async () => {
