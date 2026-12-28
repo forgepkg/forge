@@ -152,13 +152,14 @@ with any `artifactType`; Docker schema 1 is refused.
 - **Immutable tags**: `"immutable_tags": true` refuses to move an existing
   tag to another manifest (re-pushing the same manifest is fine). With
   `"latest_mutable": true`, `latest` may still move, and `"mutable_tags"`
-  lists the other tags that may: `["10.*", "team/*:*"]` lets every tag that
-  starts with `10.` move, and every tag of the images under `team/`. A
-  pattern is a tag of any image, or `<image>:<tag>` with the image's name in
-  the repository (`team/app`, not `docker-hosted/team/app`). `*` (also across
-  `/`), `?`, `[…]` and `{a,b}` match as in the tag patterns of image
-  retention, and case matters. In the web UI: *Allow moving latest* and
-  *Allow moving other tags*.
+  lists the other tags that may: `["10.0", "11.0"]`. An entry is a tag of any
+  image, or `<image>:<tag>` with the image's name in the repository
+  (`team/app:10.0`, not `docker-hosted/team/app:10.0`). It names the whole
+  tag (`10.0` is not `10.0.1`), or is a pattern: `10.*`, or `team/*:*` for
+  every tag of the images under `team/`. `*` (also across `/`), `?`, `[…]`
+  and `{a,b}` match as in the tag patterns of image retention, and case
+  matters. In the web UI: *Allow moving latest* and *Allow moving other
+  tags*.
 - A manifest must name blobs the image has (`MANIFEST_BLOB_UNKNOWN`
   otherwise), except non-distributable layers and the OCI empty config
   (`{}`), which Forge stores itself when it is missing.

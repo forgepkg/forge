@@ -834,11 +834,11 @@ describe('docker repositories: create', () => {
     expect(others).toBeDisabled()
     await user.click(screen.getByLabelText(/Immutable tags/))
     // One per line or comma separated; the comma of a `{a,b}` is the glob's.
-    await user.type(others, '10.*, team/*:*\n{{11,12}.0')
+    await user.type(others, '10.0, 11.0\nteam/*:*\n{{12,13}.0')
     await create(user)
     expect(toCreateBody(lastValues(onSubmit))).toMatchObject({
       immutable_tags: true,
-      mutable_tags: ['10.*', 'team/*:*', '{11,12}.0'],
+      mutable_tags: ['10.0', '11.0', 'team/*:*', '{12,13}.0'],
     })
 
     await user.click(screen.getByLabelText(/Immutable tags/))

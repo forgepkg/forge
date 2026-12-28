@@ -846,13 +846,14 @@ export function RepositoryForm({
                   value={values.mutable_tags}
                   disabled={!values.immutable_tags}
                   onChange={(e) => set('mutable_tags', e.target.value)}
-                  placeholder={'10.*\nteam/*:*'}
+                  placeholder={'10.0\n11.0'}
                   description={
                     <>
                       With immutable tags, the tags that may still be re-pointed, one per
-                      line: a tag of any image (<Code>10.*</Code>), or an image, without this
-                      repository&apos;s name, and a tag (<Code>team/*:*</Code> for every tag
-                      under <Code>team/</Code>). <Code>*</Code> matches any characters.
+                      line, such as <Code>10.0</Code>: of every image, or of the one named
+                      before it, without this repository&apos;s name (
+                      <Code>team/app:10.0</Code>). <Code>*</Code> matches any characters (
+                      <Code>10.*</Code>, <Code>team/*:*</Code>).
                     </>
                   }
                 />
