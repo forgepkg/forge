@@ -12,7 +12,7 @@ Import them from `~/components/ui`.
   cells) or `ink-faint` (placeholders, separators). Forge orange (`heat`) is
   the only accent: the primary button, links, the selected tab, focus. Kinds
   have their own colours (`hosted` blue, `proxy` teal, `group` violet), used
-  only by `KindBadge` and the rail's dots. States (`ok`, `warn`, `danger`)
+  only by `KindBadge`. States (`ok`, `warn`, `danger`)
   always come with a word.
 - **Tailwind.** `styles.css` maps the tokens into Tailwind's theme and turns
   the stock palette off: use `bg-surface`, `text-ink-muted`, `border-line`,

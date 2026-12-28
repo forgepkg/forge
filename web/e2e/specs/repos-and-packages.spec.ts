@@ -86,7 +86,6 @@ test('a pushed package appears in the repo folder view and in package detail', a
   // Folder view: open the repository from the Browse root, then search within
   // it — search is per repository now, so there is no cross-repo ambiguity.
   await page.goto('/')
-  // (The rail lists the repository too; open it from the page.)
   await page
     .getByRole('main')
     .getByRole('link', { name: new RegExp(`\\b${repo}\\b`) })
