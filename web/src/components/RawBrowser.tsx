@@ -387,7 +387,7 @@ function FileDetails({
         onClose={() => setConfirming(false)}
         icon="Trash"
         tone="danger"
-        title={`Delete ${entry.name}?`}
+        title={`Delete ${entry.name} from ${repo}?`}
         description="Clients that download it from this URL start failing. This cannot be undone."
         confirmLabel={remove.isPending ? 'Deleting…' : 'Delete file'}
         confirmVariant="danger-solid"
@@ -519,7 +519,7 @@ function DirectoryDelete({
         onClose={() => setConfirming(false)}
         icon="Trash"
         tone="danger"
-        title={`Delete ${path}?`}
+        title={`Delete ${path} from ${repo}?`}
         description={
           proxy
             ? 'Every file below it goes from the cache; Forge fetches them from the upstream again when asked. This cannot be undone.'
