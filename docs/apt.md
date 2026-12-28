@@ -312,6 +312,7 @@ deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://forge.exa
   upstream is down. *Delete cached file* on the same page (or
   `DELETE /admin/repositories/{name}/files?path=<path>`, a path ending in
   `/` for a directory) evicts a file at once.
+- Pointing the proxy at another `remote_url` empties its cache.
 
 There is no package delay for apt proxies: the indexes are the upstream's,
 signed, and cannot leave a version out.

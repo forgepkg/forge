@@ -1766,8 +1766,9 @@ pub async fn update(
                 return db_error(e);
             }
         }
-        // A files proxy's files are the previous upstream's: likewise.
-        if state.formats.stores_files(&existing.format) {
+        // Files are the previous upstream's likewise: a files proxy's, and
+        // those a package format's keeps (apt's packages and indexes).
+        if !images {
             match repository_dao::lock_repository(&mut *tx, updated.id).await {
                 Ok(_) => {}
                 Err(e) => return db_error(e),
