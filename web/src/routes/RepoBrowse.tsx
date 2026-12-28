@@ -24,6 +24,7 @@ import {
   Checkbox,
   Columns,
   Icon,
+  Notice,
   Page,
   PageHeader,
   Paginator,
@@ -336,10 +337,12 @@ function PackageBrowse({
       isLoading={search.isLoading}
       isError={search.isError}
       offline={isRepositoryOffline(search.error)}
+      noSuchRepository={search.error?.status === 404 || search.error?.status === 403}
       errorMessage={search.error?.message}
       onRetry={() => void search.refetch()}
       total={search.data?.total ?? 0}
       items={search.data?.items ?? []}
+      failed={search.data?.failed ?? []}
       hasQuery={q.length > 0}
       skip={skip}
       onSkipChange={onSkipChange}
@@ -352,10 +355,12 @@ function RepoBrowseResults({
   isLoading,
   isError,
   offline,
+  noSuchRepository,
   errorMessage,
   onRetry,
   total,
   items,
+  failed,
   hasQuery,
   skip,
   onSkipChange,
@@ -364,16 +369,28 @@ function RepoBrowseResults({
   isError: boolean
   /** The search failed because the repository is offline (503). */
   offline: boolean
+  /** The search failed because there is no such repository to this user. */
+  noSuchRepository: boolean
   errorMessage?: string
   onRetry: () => void
   total: number
   items: BrowseItem[]
+  /** A group's members that could not be searched. */
+  failed: string[]
   hasQuery: boolean
   skip: number
   onSkipChange: (next: number) => void
 }) {
   if (isError && offline) {
     return <RepositoryOfflineState onRetry={onRetry} />
+  }
+
+  if (isError && noSuchRepository) {
+    return (
+      <EmptyState title="Repository not found" icon="Repository" bordered={false}>
+        There is no repository of this name, or this account may not read it.
+      </EmptyState>
+    )
   }
 
   if (isError) {
@@ -397,6 +414,25 @@ function RepoBrowseResults({
     return <PastLastPage noun="packages" total={total} />
   }
 
+  const missing = failed.length > 0 && (
+    <div className="p-4">
+      <Notice
+        tone="warn"
+        title={`${failed.join(', ')} could not be searched`}
+        action={
+          <Button size="sm" icon="Refresh" onClick={onRetry}>
+            Retry
+          </Button>
+        }
+      >
+        {failed.length === 1 ? 'This member is' : 'These members are'} offline or failed to
+        answer. Packages only {failed.length === 1 ? 'it has' : 'they have'} are missing here.
+      </Notice>
+    </div>
+  )
+
+  if (items.length === 0 && missing) return missing
+
   if (items.length === 0) {
     return (
       <EmptyState title="No packages found" bordered={false}>
@@ -409,6 +445,7 @@ function RepoBrowseResults({
 
   return (
     <>
+      {missing}
       <Table caption="Packages">
         <TableHead>
           <TableHeader>Package</TableHeader>

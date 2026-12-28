@@ -217,6 +217,10 @@ const UPSTREAM_SEARCH_BACKOFF: std::time::Duration = std::time::Duration::from_s
 /// listing for the whole connect or metadata timeout before the cache
 /// answers. Ids without cached versions still ask it.
 const UPSTREAM_LISTING_BACKOFF: std::time::Duration = std::time::Duration::from_secs(60);
+/// Cache namespace marking one package whose version listing the upstream
+/// failed to answer, keyed as [`NS_UPSTREAM_VERSIONS`], for
+/// [`UPSTREAM_LISTING_BACKOFF`]; see [`ProxyRepo::listing_failed`].
+const NS_PACKAGE_LISTING_FAILED: &str = "proxy_package_listing_failed";
 /// Default metadata TTL when a proxy leaves `metadata_ttl_seconds` unset.
 pub const DEFAULT_METADATA_TTL_SECONDS: i64 = 600;
 /// Default negative-cache TTL when a proxy leaves `not_found_ttl_seconds` unset.
@@ -2134,6 +2138,15 @@ impl ProxyRepo {
                 // document) is no reason to stop asking for the others.
                 let e = RepoError::from(e);
                 let outage = matches!(e, RepoError::Upstream(_));
+                let _ = self
+                    .cache
+                    .get_or_try_insert_local(
+                        NS_PACKAGE_LISTING_FAILED,
+                        &Self::versions_key(repo, lower_id),
+                        UPSTREAM_LISTING_BACKOFF,
+                        || async { Ok::<_, ()>(true) },
+                    )
+                    .await;
                 if outage {
                     let _ = self
                         .cache
@@ -2163,15 +2176,34 @@ impl ProxyRepo {
     /// Whether a version listing of `repo`'s upstream failed within the last
     /// [`UPSTREAM_LISTING_BACKOFF`].
     async fn upstream_listing_failed(&self, repo: &Repository) -> bool {
+        self.failure_marked(NS_UPSTREAM_LISTING_FAILED, &Self::upstream_scope(repo))
+            .await
+    }
+
+    /// Whether `repo`'s upstream failed to list package `lower_id` within the
+    /// last minute, on this instance: unreachable (whichever package it was
+    /// asked for), or answering this one unusably (its credentials refused,
+    /// say). Reads serve what is cached meanwhile, so nothing but this tells
+    /// a caller that a refresh did not happen. A listing that succeeded since
+    /// does not clear it: ask only of a listing that is still due.
+    pub async fn listing_failed(&self, repo: &Repository, lower_id: &str) -> bool {
+        self.upstream_listing_failed(repo).await
+            || self
+                .failure_marked(
+                    NS_PACKAGE_LISTING_FAILED,
+                    &Self::versions_key(repo, lower_id),
+                )
+                .await
+    }
+
+    /// Whether `key` is marked in `namespace`, a namespace of failures.
+    async fn failure_marked(&self, namespace: &'static str, key: &str) -> bool {
         // Lookup only: the factory never yields a value, so a miss caches
         // nothing.
         self.cache
-            .get_or_try_insert_local(
-                NS_UPSTREAM_LISTING_FAILED,
-                &Self::upstream_scope(repo),
-                UPSTREAM_LISTING_BACKOFF,
-                || async { Err::<bool, ()>(()) },
-            )
+            .get_or_try_insert_local(namespace, key, UPSTREAM_LISTING_BACKOFF, || async {
+                Err::<bool, ()>(())
+            })
             .await
             .is_ok()
     }
@@ -3156,7 +3188,11 @@ impl ProxyRepo {
         if enrich {
             self.enrich_hits(repo_row.id, &mut hits).await;
         }
-        Ok(SearchResult { total_hits, hits })
+        Ok(SearchResult {
+            total_hits,
+            hits,
+            failed_members: Vec::new(),
+        })
     }
 
     /// The `listable` conditions of a cache search, as of now
@@ -4178,6 +4214,7 @@ impl ProxyRepo {
         Ok(SearchResult {
             total_hits,
             hits: out,
+            failed_members: Vec::new(),
         })
     }
 }

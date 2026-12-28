@@ -397,6 +397,33 @@ describe('RepoBrowse (per-repo search)', () => {
     expect(await screen.findByText('No packages found')).toBeInTheDocument()
   })
 
+  it("names a group's members that could not be searched, next to the others' packages", async () => {
+    mockApi(() => jsonResponse({ ...page(1, ['Acme.Core']), failed: ['internal'] }))
+
+    await renderBrowse('/repos/nuget')
+
+    expect(await screen.findByText('Acme.Core')).toBeInTheDocument()
+    expect(screen.getByRole('alert')).toHaveTextContent('internal could not be searched')
+  })
+
+  it('does not call a group empty when a member could not be searched', async () => {
+    mockApi(() => jsonResponse({ total: 0, items: [], failed: ['internal'] }))
+
+    await renderBrowse('/repos/nuget')
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('internal could not be searched')
+    expect(screen.queryByText('No packages found')).toBeNull()
+  })
+
+  it.each([403, 404])('says there is no such repository on a %i', async (status) => {
+    mockApi(() => new Response('no', { status }))
+
+    await renderBrowse('/repos/nope')
+
+    expect(await screen.findByText('Repository not found')).toBeInTheDocument()
+    expect(screen.queryByText('No packages found')).toBeNull()
+  })
+
   it('a page past the last result offers a way back instead of looking empty', async () => {
     // An old bookmark: 25 packages, but skip=40 is past the last page.
     mockApi((url) => {

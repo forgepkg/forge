@@ -6,6 +6,7 @@ import {
   delaySourceLabel,
   isRepositoryOffline,
   showsCache,
+  unknownDependencies,
   type AppliedDelay,
   type DetailVersion,
   type PackageDetail,
@@ -33,6 +34,7 @@ import {
   CommandSnippet,
   Dialog,
   FactList,
+  Notice,
   Page,
   PageHeader,
   Panel,
@@ -86,8 +88,11 @@ function PackageDetailPage() {
     showsCache(detail.data?.repo_kind ?? repoInfo?.kind) && repoInfo?.online !== false
   const askRefresh = () =>
     refresh.mutate(undefined, {
-      onSuccess: (refreshed) =>
-        toast({ tone: 'ok', title: `Refreshed ${refreshed.original_id} from the upstream` }),
+      onSuccess: (refreshed) => {
+        // Answered from the cache, as the upstream did not: the page says so.
+        if (refreshed.upstream_failed) return
+        toast({ tone: 'ok', title: `Refreshed ${refreshed.original_id} from the upstream` })
+      },
     })
   const crumbs = [
     { label: 'Repositories', to: '/' },
@@ -140,6 +145,7 @@ function PackageDetailPage() {
   const pkg = detail.data
   if (!pkg) return null
   const hasDependencies = Object.keys(pkg.dependency_groups_by_version).length > 0
+  const unknown = unknownDependencies(pkg)
   const npm = format === 'npm'
   const tags = pkg.tags ?? {}
   const latest = tags.latest
@@ -180,6 +186,9 @@ function PackageDetailPage() {
           title="Could not refresh from the upstream"
           message={refresh.error.body || refresh.error.message}
         />
+      )}
+      {pkg.upstream_failed && (
+        <UpstreamFailed proxies={pkg.upstream_failed} kind={pkg.repo_kind} />
       )}
       <Columns
         aside={
@@ -283,7 +292,9 @@ function PackageDetailPage() {
               </pre>
             ) : (
               <EmptyState title="No README" icon="File" bordered={false}>
-                The latest version was published without one.
+                {showsCache(pkg.repo_kind)
+                  ? 'Forge has cached no README of the latest version.'
+                  : 'The latest version was published without one.'}
               </EmptyState>
             )}
           </Panel>
@@ -307,8 +318,17 @@ function PackageDetailPage() {
             />
           ) : (
             <EmptyState title="No dependency information" icon="Layers" bordered={false}>
-              No dependency information available.
+              {unknown > 0
+                ? 'Forge has not cached the metadata of these versions, so their dependencies are unknown.'
+                : 'No dependency information available.'}
             </EmptyState>
+          )}
+          {hasDependencies && unknown > 0 && (
+            <p className="m-0 px-4 py-3 text-ink-muted">
+              {unknown === 1 ? '1 version is' : `${unknown} versions are`} not listed here: Forge
+              has not cached {unknown === 1 ? 'its' : 'their'} metadata, so{' '}
+              {unknown === 1 ? 'its' : 'their'} dependencies are unknown.
+            </p>
           )}
         </Panel>
       </Columns>
@@ -414,6 +434,26 @@ function cacheAge(pkg: PackageDetail) {
       {age && pkg.refreshing && ' · '}
       {pkg.refreshing && 'refreshing from the upstream…'}
     </span>
+  )
+}
+
+/**
+ * The upstream of `proxies` did not answer for the package (`upstream_failed`):
+ * the page is what Forge had cached before.
+ */
+function UpstreamFailed({ proxies, kind }: { proxies: string[]; kind: string }) {
+  return (
+    <Notice
+      tone="warn"
+      title={
+        kind === 'group'
+          ? `The upstream of ${proxies.join(', ')} did not answer`
+          : 'The upstream did not answer'
+      }
+    >
+      It is unreachable, or it refused the proxy. The page shows what Forge has cached. Forge
+      waits a minute before it asks the upstream again.
+    </Notice>
   )
 }
 

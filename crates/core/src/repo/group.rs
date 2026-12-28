@@ -1042,6 +1042,7 @@ impl GroupRepo {
             .await;
         let mut searches: Vec<MemberSearch> = Vec::with_capacity(graph.leaves.len());
         let mut failures = MemberFailures::default();
+        let mut failed_members = Vec::new();
         for (leaf, outcome) in graph.leaves.iter().zip(outcomes) {
             searches.push(match outcome {
                 Ok(search) => {
@@ -1050,6 +1051,7 @@ impl GroupRepo {
                 }
                 Err(e) => {
                     failures.failed(&leaf.name, e);
+                    failed_members.push(leaf.name.clone());
                     MemberSearch::failed(searches_upstream(params, leaf))
                 }
             });
@@ -1145,7 +1147,11 @@ impl GroupRepo {
             .page_hits(&graph, &member_ops, &mut searches, params, page)
             .await?;
         let hits = self.enrich_page(&graph, &member_ops, page).await;
-        Ok(SearchResult { total_hits, hits })
+        Ok(SearchResult {
+            total_hits,
+            hits,
+            failed_members,
+        })
     }
 
     /// The hits of the final page, given as the `(member, position)` of each

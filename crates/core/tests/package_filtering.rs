@@ -89,7 +89,11 @@ impl RepoReadOps for FixtureReads {
             .skip(params.skip)
             .take(params.effective_take())
             .collect();
-        Ok(SearchResult { total_hits, hits })
+        Ok(SearchResult {
+            total_hits,
+            hits,
+            failed_members: Vec::new(),
+        })
     }
 }
 
