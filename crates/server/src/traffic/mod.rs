@@ -9,7 +9,9 @@
 //!   ([`client_network`]), the rest of the address dropped before it is
 //!   noted, so that it is neither written nor shown.
 //! * The settings ([`TrafficSettings`]) are kept in `forge_setting` under
-//!   [`SETTINGS_KEY`]; every instance follows a change with its next flush.
+//!   [`SETTINGS_KEY`]; every instance follows a change with its next flush,
+//!   and drops what it counted since the last one when it finds recording
+//!   turned off. An instance counts nothing before it has read them.
 //! * The worker flushes once a minute, a couple of seconds after the minute
 //!   turns; it loads the geolocation databases from the bucket when they
 //!   change ([`GEO_REFRESH_INTERVAL`]), and about once an hour, at a random
@@ -23,7 +25,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use forge_core::auth::login_throttle::client_network;
-use forge_traffic::{Traffic, TrafficSettings};
+use forge_traffic::{FlushReport, Traffic, TrafficSettings};
 use sqlx::PgPool;
 use tokio::task::JoinHandle;
 use tracing::Instrument;
@@ -94,8 +96,8 @@ async fn follow_settings(pool: &PgPool, traffic: &Traffic) -> Option<TrafficSett
             } else {
                 tracing::warn!(
                     error = %e,
-                    "cannot read the traffic settings; until they are read, client addresses \
-                     are dropped and nothing is pruned"
+                    "cannot read the traffic settings; until they are read, no request is \
+                     counted and nothing is pruned"
                 );
             }
             applied
@@ -103,28 +105,22 @@ async fn follow_settings(pool: &PgPool, traffic: &Traffic) -> Option<TrafficSett
     }
 }
 
-/// What a flush writes with: `settings`, or before any were read, the
-/// defaults without client addresses.
-fn flush_settings(settings: Option<&TrafficSettings>) -> TrafficSettings {
-    settings.cloned().unwrap_or(TrafficSettings {
-        client_addresses: false,
-        ..TrafficSettings::default()
-    })
-}
-
-/// Flush what was counted with `settings` ([`flush_settings`]) and, when
-/// `prune` and the settings were read, delete the files past their retention.
-/// Returns whether all of it went well.
+/// Flush what was counted with `settings` and, when `prune`, delete the
+/// files past their retention. Nothing before the settings were read: no
+/// request was counted. Returns whether all of it went well.
 async fn flush_and_prune(
     traffic: &Traffic,
     settings: Option<&TrafficSettings>,
     prune: bool,
     now: DateTime<Utc>,
 ) -> bool {
-    let mut ok = traffic.flush(&flush_settings(settings), now).await.failures == 0;
-    let Some(settings) = settings.filter(|_| prune) else {
-        return ok;
+    let Some(settings) = settings else {
+        return true;
     };
+    let mut ok = traffic.flush(settings, now).await.failures == 0;
+    if !prune {
+        return ok;
+    }
     match forge_traffic::layout::prune(&*traffic.objects, settings, now).await {
         Ok(0) => {}
         Ok(deleted) => {
@@ -207,9 +203,11 @@ pub async fn flush_on_shutdown(traffic: &Traffic, pool: &PgPool) {
         let settings = tokio::time::timeout(SHUTDOWN_READ, follow_settings(pool, traffic))
             .await
             .unwrap_or_else(|_| traffic.applied());
-        traffic
-            .flush(&flush_settings(settings.as_ref()), Utc::now())
-            .await
+        match settings {
+            Some(settings) => traffic.flush(&settings, Utc::now()).await,
+            // Never read: nothing was counted.
+            None => FlushReport::default(),
+        }
     };
     match tokio::time::timeout(SHUTDOWN_FLUSH, flush).await {
         Ok(report) if report.failures > 0 => {
@@ -294,7 +292,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nothing_is_pruned_and_no_address_written_before_the_settings_are_read() {
+    async fn nothing_is_pruned_or_recorded_before_the_settings_are_read() {
         let traffic = traffic();
         let pool = unreachable_pool();
         let now = Utc::now();
@@ -311,15 +309,40 @@ mod tests {
             traffic.objects.get(&old).await.unwrap().is_some(),
             "pruned before the settings were read"
         );
-        let written = overview(&traffic, now).await;
-        assert_eq!(written.totals.requests, 1, "the request is counted");
-        assert!(written.clients.is_empty(), "{:?}", written.clients);
+        flush_on_shutdown(&traffic, &pool).await;
+        assert_eq!(overview(&traffic, now).await.totals.requests, 0);
 
-        // Read, the settings prune.
+        // Read, the settings record and prune; the request before is not
+        // counted.
         let read = TrafficSettings::default();
         traffic.apply(&read);
+        request(&traffic, now);
         flush_and_prune(&traffic, Some(&read), true, now).await;
         assert!(traffic.objects.get(&old).await.unwrap().is_none());
+        assert_eq!(overview(&traffic, now).await.totals.requests, 1);
+    }
+
+    #[tokio::test]
+    async fn what_was_counted_before_recording_was_turned_off_is_dropped() {
+        let traffic = traffic();
+        traffic.apply(&TrafficSettings::default());
+        let now = Utc::now();
+        request(&traffic, now);
+        // Turned off on another instance: this one reads it with its next
+        // flush.
+        let off = TrafficSettings {
+            enabled: false,
+            ..TrafficSettings::default()
+        };
+        traffic.apply(&off);
+        assert!(flush_and_prune(&traffic, Some(&off), false, now).await);
+        assert_eq!(overview(&traffic, now).await.totals.requests, 0);
+
+        // And not written once it is turned on again.
+        let on = TrafficSettings::default();
+        traffic.apply(&on);
+        flush_and_prune(&traffic, Some(&on), false, now).await;
+        assert_eq!(overview(&traffic, now).await.totals.requests, 0);
     }
 
     #[test]

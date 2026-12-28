@@ -21,8 +21,10 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 /// test servers share one bucket, and the databases have one key each in it.
 static GEOIP_BUCKET: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// A server that records: the settings are read and applied, as the traffic
+/// worker does at its start (the test servers run no worker).
 async fn server(extra_toml: Option<String>) -> TestServer {
-    common::start_with(
+    let srv = common::start_with(
         common::fresh_pool().await,
         common::ServerOpts {
             bootstrap_admin: Some((format!("admin{}@example.com", unique()), "adminpw".into())),
@@ -30,7 +32,12 @@ async fn server(extra_toml: Option<String>) -> TestServer {
             ..Default::default()
         },
     )
-    .await
+    .await;
+    let settings = forge_server::traffic::read_settings(&srv.pool)
+        .await
+        .unwrap();
+    srv.state.traffic.apply(&settings);
+    srv
 }
 
 async fn admin(
