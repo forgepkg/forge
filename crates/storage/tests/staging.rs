@@ -103,13 +103,13 @@ async fn a_sized_stage_is_read_while_it_is_written() {
         other => panic!("expected StagingFull, got {:?}", other.err()),
     }
     let reader = stage.reader();
-    stage.write(&[1u8; 20_000]).await.unwrap();
+    stage.write(vec![1u8; 20_000].into()).await.unwrap();
     assert_eq!(stage.written(), 20_000);
     assert_eq!(reader.read_at(0, 30_000).await.unwrap().len(), 20_000);
-    stage.write(&[2u8; 40_000]).await.unwrap();
+    stage.write(vec![2u8; 40_000].into()).await.unwrap();
     assert_eq!(reader.read_at(19_999, 2).await.unwrap().as_ref(), [1, 2]);
     assert!(matches!(
-        stage.write(&[3]).await,
+        stage.write(vec![3].into()).await,
         Err(CasError::SizeMismatch { declared: 60_000 })
     ));
 
@@ -148,6 +148,39 @@ async fn a_sized_stage_is_read_while_it_is_written() {
     ));
     drop(big);
     drop(cas.stage_sized(6 << 30).expect("all of it again"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The CPU time this thread has used.
+#[cfg(target_os = "linux")]
+fn thread_cpu_time() -> Duration {
+    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap();
+    Duration::from_nanos(stat.split_whitespace().next().unwrap().parse().unwrap())
+}
+
+/// A sized stage hashes what is written to it off the runtime's worker,
+/// which goes on serving the stage's readers meanwhile (#915). By the
+/// worker's CPU time, which other load on the machine does not change.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "current_thread")]
+async fn a_sized_stage_hashes_off_the_runtimes_worker() {
+    const SIZE: usize = 16 * 1024 * 1024;
+    let dir = scratch_dir("sized-worker");
+    let cas = cas(Staging::new(&dir, None).unwrap());
+    let mut stage = cas.stage_sized(SIZE as u64).unwrap();
+    let chunk = vec![7u8; SIZE];
+
+    let start = thread_cpu_time();
+    std::hint::black_box(sha2::Sha256::digest(&chunk));
+    let hashing = thread_cpu_time() - start;
+    let start = thread_cpu_time();
+    stage.write(chunk.into()).await.unwrap();
+    let writing = thread_cpu_time() - start;
+    assert!(
+        writing < hashing / 2,
+        "writing took {writing:?} of the worker's time, hashing alone takes {hashing:?}"
+    );
+    drop(stage);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
