@@ -6,8 +6,16 @@
 //! conversation's budget (4 × that) has room for, and a scripted format asks
 //! for all of them in one round, which fetches four at a time.
 //!
-//! Against the code before the fix the test measures 28 ×
-//! `max_metadata_bytes` (19 × with a local cache that keeps no document).
+//! The allocator counts allocations larger than [`PIECE`] apart from the
+//! others. A document read into memory, its encoding and every other copy of
+//! it is one of the large ones, and how many of those there are at once is
+//! what the budget decides: their peak is the same in every run. The others
+//! are mostly the read buffers of the proxy's HTTP connections. How many of
+//! those are full at once depends on how the connections' tasks are
+//! scheduled, so one bound on the sum of both failed now and then (#969).
+//!
+//! Against the code before the fix the test measures 27 ×
+//! `max_metadata_bytes` in large allocations.
 
 mod common;
 
@@ -30,15 +38,65 @@ use forge_format_api::{
 };
 use tokio::net::TcpListener;
 
+/// The largest allocation that is not counted as a document's: more than a
+/// read buffer of an HTTP connection can be, and a quarter of a
+/// [`DOCUMENT`]. hyper keeps at most 408 KiB unread in one (its
+/// `DEFAULT_MAX_BUFFER_SIZE`), and `BytesMut` doubles one with too little
+/// room behind what is unread only while it is smaller than twice that, so
+/// it stays under four times that, 1.6 MiB.
+const PIECE: usize = 2 * MIB;
+
+/// Bytes held, and their peak.
+struct Held {
+    now: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+impl Held {
+    const fn new() -> Self {
+        Held {
+            now: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        }
+    }
+
+    /// Start the peak over from what is held now, which is returned.
+    fn restart(&self) -> usize {
+        let now = self.now.load(Ordering::Relaxed);
+        self.peak.store(now, Ordering::Relaxed);
+        now
+    }
+
+    /// The peak since [`Self::restart`] returned `before`, above that.
+    fn peak_above(&self, before: usize) -> usize {
+        self.peak.load(Ordering::Relaxed).saturating_sub(before)
+    }
+}
+
+/// Allocations larger than [`PIECE`]: documents, and copies of them.
+static LARGE: Held = Held::new();
+/// All others.
+static SMALL: Held = Held::new();
+
 /// The system allocator, counting the bytes held and their peak.
 struct Counting;
 
-static HELD: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
+fn held(size: usize) -> &'static Held {
+    if size > PIECE {
+        &LARGE
+    } else {
+        &SMALL
+    }
+}
 
 fn took(bytes: usize) {
-    let held = HELD.fetch_add(bytes, Ordering::Relaxed) + bytes;
-    PEAK.fetch_max(held, Ordering::Relaxed);
+    let held = held(bytes);
+    let now = held.now.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    held.peak.fetch_max(now, Ordering::Relaxed);
+}
+
+fn gave(bytes: usize) {
+    held(bytes).now.fetch_sub(bytes, Ordering::Relaxed);
 }
 
 unsafe impl GlobalAlloc for Counting {
@@ -51,7 +109,7 @@ unsafe impl GlobalAlloc for Counting {
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         System.dealloc(ptr, layout);
-        HELD.fetch_sub(layout.size(), Ordering::Relaxed);
+        gave(layout.size());
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let new = System.realloc(ptr, layout, new_size);
@@ -59,7 +117,7 @@ unsafe impl GlobalAlloc for Counting {
             // Counted as the copy it may be: the new allocation beside the
             // old one, then the old one freed.
             took(new_size);
-            HELD.fetch_sub(layout.size(), Ordering::Relaxed);
+            gave(layout.size());
         }
         new
     }
@@ -69,8 +127,9 @@ unsafe impl GlobalAlloc for Counting {
 static ALLOCATOR: Counting = Counting;
 
 const MIB: usize = 1024 * 1024;
-/// `proxy.max_metadata_bytes` of the test.
-const MAX_DOCUMENT: usize = 4 * MIB;
+/// `proxy.max_metadata_bytes` of the test: more than the small allocations
+/// come to at once, so that these cannot hide a document kept in pieces.
+const MAX_DOCUMENT: usize = 8 * MIB;
 /// A document of the upstream: just under the limit.
 const DOCUMENT: usize = MAX_DOCUMENT - 1024;
 /// The documents the format asks for: twice what the conversation keeps.
@@ -162,7 +221,7 @@ async fn upstream() -> String {
 ///
 /// The bytes were counted once a document had been read, cached and
 /// decoded, so the four fetches of a round each held theirs, and the copies
-/// made on the way, whatever the conversation kept already: 28 ×
+/// made on the way, whatever the conversation kept already: 27 ×
 /// `max_metadata_bytes` here, the cache's share included, where 9 1/3 × is
 /// the bound.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -200,10 +259,10 @@ async fn a_conversation_reads_its_documents_within_its_budget() {
         .await
         .expect("insert proxy repository");
 
-    let before = HELD.load(Ordering::Relaxed);
-    PEAK.store(before, Ordering::Relaxed);
+    let (large_before, small_before) = (LARGE.restart(), SMALL.restart());
     let versions = px.list_versions(&repo, "Sample.Lib").await.unwrap();
-    let peak = PEAK.load(Ordering::Relaxed).saturating_sub(before);
+    let large = LARGE.peak_above(large_before);
+    let small = SMALL.peak_above(small_before);
 
     assert_eq!(versions.len(), 1, "the format answers with what it read");
     let seen = seen.lock().unwrap().clone();
@@ -214,19 +273,32 @@ async fn a_conversation_reads_its_documents_within_its_budget() {
         "four documents fit 4 x max_metadata_bytes; the others are not read"
     );
     // The conversation: 4 x for its documents and 4/3 x for the one being
-    // encoded. The cache: the encodings of the three read before it. And two
-    // megabytes for everything else that is allocated meanwhile.
+    // encoded. The cache: the encodings of the three read before it. Nothing
+    // else that is allocated meanwhile is as large as a document, so there is
+    // no allowance.
     let encoded = MAX_DOCUMENT * 4 / 3;
-    let bound = 4 * MAX_DOCUMENT + encoded + 3 * encoded + 2 * MIB;
+    let bound = 4 * MAX_DOCUMENT + encoded + 3 * encoded;
+    let times = |bytes: usize| bytes as f64 / MAX_DOCUMENT as f64;
     println!(
-        "peak: {peak} bytes, {:.2} x max_metadata_bytes (bound: {:.2} x)",
-        peak as f64 / MAX_DOCUMENT as f64,
-        bound as f64 / MAX_DOCUMENT as f64
+        "peak: {large} bytes of documents, {:.2} x max_metadata_bytes (bound: {:.2} x); \
+         {small} bytes in pieces, {:.2} x (bound: 1 x)",
+        times(large),
+        times(bound),
+        times(small)
     );
     assert!(
-        peak <= bound,
-        "the conversation and the cache held {peak} bytes at their peak \
+        large <= bound,
+        "the conversation and the cache held {large} bytes of documents at their peak \
          ({:.2} x max_metadata_bytes), over {bound}",
-        peak as f64 / MAX_DOCUMENT as f64
+        times(large)
+    );
+    // The rest does not grow with the documents: the read buffers of the
+    // connections, 408 KiB each as a rule, the spools and the database's
+    // connections, about half of this bound when many of them are full at
+    // once. A document held in pieces, beside the budget, would show here.
+    assert!(
+        small <= MAX_DOCUMENT,
+        "allocations of at most {PIECE} bytes came to {small} bytes at their peak, \
+         a document's worth: is one held in pieces?"
     );
 }
