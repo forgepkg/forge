@@ -790,7 +790,7 @@ pub(crate) async fn read_capped(
     let mut bytes = Vec::with_capacity(resp.content_length().unwrap_or(0).min(max as u64) as usize);
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(ReadCappedError::Read)?;
+        let chunk = chunk.map_err(|e| ReadCappedError::Read(e.without_url()))?;
         if chunk.len() > max.saturating_sub(bytes.len()) {
             return Err(ReadCappedError::TooLarge);
         }

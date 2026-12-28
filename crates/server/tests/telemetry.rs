@@ -1136,3 +1136,221 @@ async fn a_log_record_carries_the_trace_of_its_request() {
     })
     .await;
 }
+
+/// An upstream whose URLs hold secrets everywhere they can: a token in the
+/// path of every `remote_url` below it (`/<token>/...`, as Gemfury has it),
+/// and downloads redirected to a URL with a password and a signature, which
+/// nothing answers. What `id` a package has says how it fails.
+async fn start_secret_upstream(token: &str) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    let base = format!("{host}/{token}");
+    // Bound and dropped: nothing listens there.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let signed = format!("http://cdnuser:cdn-password@{closed}/blob?X-Amz-Signature=cdn-signature");
+    let answer = move |uri: axum::http::Uri| {
+        let (base, signed) = (base.clone(), signed.clone());
+        async move {
+            let path = uri.path();
+            if path.ends_with("/v3/index.json") {
+                return Json(json!({
+                    "version": "3.0.0",
+                    "resources": [
+                        {"@id": format!("{base}/flat/"), "@type": "PackageBaseAddress/3.0.0"},
+                    ],
+                }))
+                .into_response();
+            }
+            if path.contains("/badlist") {
+                return "no JSON".into_response();
+            }
+            if path.contains("/elsewhere") && path.ends_with(".nupkg") {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            if path.contains("/broken") {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            if path.contains("/redirected") && !path.ends_with("index.json") {
+                return (StatusCode::FOUND, [("location", signed)]).into_response();
+            }
+            if path.ends_with("/index.json") {
+                return Json(json!({"versions": ["1.0.0"]})).into_response();
+            }
+            if let (Some(id), true) = (path.split('/').nth(3), path.ends_with(".nupkg")) {
+                let id = if id.starts_with("mismatch") {
+                    "another"
+                } else {
+                    id
+                };
+                return common::make_nupkg(id, "1.0.0").into_response();
+            }
+            StatusCode::NOT_FOUND.into_response()
+        }
+    };
+    let app = Router::new().fallback(answer);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    host
+}
+
+/// No log record and no span holds the secrets of an upstream's URLs (a
+/// token in the path of a `remote_url` or of an import's source, the
+/// password and the query of a redirect's target), and both still say which
+/// document of which host failed (#605).
+#[tokio::test]
+async fn no_log_record_and_no_span_holds_the_secrets_of_an_upstream_url() {
+    let srv = start().await;
+    let token = srv.admin_token().await;
+    let u = unique();
+    let secret = format!("pathtoken{u}");
+    let host = start_secret_upstream(&secret).await;
+
+    // A NuGet proxy, whose documents and downloads fail in every way.
+    let nuget = format!("snuget{u}");
+    create_repo(
+        &srv,
+        json!({
+            "name": nuget, "kind": "proxy",
+            "remote_url": format!("{host}/{secret}/v3/index.json"),
+            "package_delay_seconds": 0,
+        }),
+    )
+    .await;
+    for id in ["mismatch", "badlist", "elsewhere", "broken", "redirected"] {
+        let statuses = nuget_restore_traced(
+            &srv,
+            &token,
+            &nuget,
+            &format!("{id}{u}"),
+            "1.0.0",
+            Some(&traceparent().0),
+        )
+        .await;
+        assert_ne!(statuses[1], StatusCode::OK, "{id}");
+    }
+
+    // A proxy of files, and one of images.
+    let raw = format!("sraw{u}");
+    create_repo(
+        &srv,
+        json!({
+            "name": raw, "kind": "proxy", "format": "raw",
+            "remote_url": format!("{host}/{secret}/files"),
+        }),
+    )
+    .await;
+    let (user, _) = srv.admin_basic();
+    let resp = srv
+        .client()
+        .get(format!(
+            "{}/repository/{raw}/redirected/file.bin",
+            srv.base_url
+        ))
+        .basic_auth(&user, Some(&token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502);
+    let docker = format!("sdocker{u}");
+    create_repo(
+        &srv,
+        json!({
+            "name": docker, "kind": "proxy", "format": "docker",
+            "remote_url": format!("{host}/{secret}"),
+        }),
+    )
+    .await;
+    let image = format!("{docker}/redirected");
+    let oci = Oci::new(&srv, &token, &image).await;
+    assert_ne!(oci.get(&image, "manifests/1").await, StatusCode::OK);
+
+    // An import from a source with a token in its path.
+    let target = format!("simport{u}");
+    create_repo(&srv, json!({"name": target, "kind": "hosted"})).await;
+    let (admin, password) = srv.admin_basic();
+    let resp = srv
+        .client()
+        .post(format!(
+            "{}/admin/repositories/{target}/imports",
+            srv.base_url
+        ))
+        .basic_auth(admin, Some(password))
+        .json(&json!({
+            "url": format!("{host}/{secret}/v3/index.json"),
+            "names": [format!("fine{u}"), format!("mismatch{u}"), format!("badlist{u}"), format!("redirected{u}")],
+            "on_conflict": "skip", "concurrency": 1, "dry_run": false,
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    assert!(
+        status.is_success(),
+        "{status}: {}",
+        resp.text().await.unwrap()
+    );
+    forge_server::import::ImportWorker::new(srv.state.clone())
+        .tick()
+        .await
+        .unwrap();
+
+    // Everything this process exported, whatever its trace.
+    let logs = || {
+        let logs = export().logs.get_emitted_logs().expect("logs");
+        logs.iter()
+            .map(|log| format!("{:?}", log.record))
+            .collect::<Vec<_>>()
+    };
+    let spans = || {
+        let spans = export().spans.get_finished_spans().expect("spans");
+        spans.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>()
+    };
+    // The failing document is named, below a masked token.
+    let shown = format!("{host}/***/flat/mismatch{u}/1.0.0/mismatch{u}.1.0.0.nupkg");
+    let leaks = |exported: Vec<String>| {
+        exported
+            .into_iter()
+            .filter(|text| {
+                [&secret, "cdn-password", "cdn-signature"]
+                    .iter()
+                    .any(|secret| text.contains(*secret))
+            })
+            .collect::<Vec<_>>()
+    };
+    eventually("the import's span", || {
+        logs()
+            .iter()
+            .any(|log| log.contains("import ended"))
+            .then_some(())
+    })
+    .await;
+    let (leaked_logs, leaked_spans) = (leaks(logs()), leaks(spans()));
+    assert!(
+        leaked_logs.is_empty() && leaked_spans.is_empty(),
+        "{} log records: {leaked_logs:#?}\n{} spans: {leaked_spans:#?}",
+        leaked_logs.len(),
+        leaked_spans.len(),
+    );
+    assert!(
+        logs()
+            .iter()
+            .any(|log| log.contains("rejected upstream package") && log.contains(&shown)),
+        "no rejection names {shown}"
+    );
+    assert!(spans().iter().any(|s| s.contains(&shown)), "{shown}");
+    for message in [
+        "proxy upstream unavailable and nothing cached answers",
+        "file proxy: upstream request failed",
+        "registry proxy: upstream request failed",
+        "import started",
+        "import item failed",
+        "package imported",
+    ] {
+        assert!(
+            logs().iter().any(|log| log.contains(message)),
+            "nothing logged {message:?}"
+        );
+    }
+}

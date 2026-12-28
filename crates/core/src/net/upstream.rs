@@ -53,6 +53,7 @@ use tracing::Instrument;
 use url::Url;
 
 use super::budget::DocumentBudget;
+use super::redact::UrlRedactor;
 
 /// Tuning for outbound proxy traffic. Built from the server's `[proxy]` config
 /// section; [`Default`] carries the documented defaults.
@@ -99,13 +100,15 @@ impl Default for UpstreamHttpConfig {
     }
 }
 
-/// Errors raised by upstream requests.
+/// Errors raised by upstream requests. They are logged: a URL in one is
+/// written by the client's [`UrlRedactor`], and the reqwest error in one has
+/// none.
 #[derive(Debug, thiserror::Error)]
 pub enum UpstreamError {
     /// Transport failure, including connect/read/total timeouts.
     #[error("upstream GET {url}: {source}")]
     Transport {
-        /// Requested URL (never carries credentials).
+        /// Requested URL.
         url: String,
         /// Underlying reqwest error.
         #[source]
@@ -298,17 +301,6 @@ fn redirect_target(from: &Url, resp: &reqwest::Response) -> Option<Url> {
     matches!(next.scheme(), "http" | "https").then_some(next)
 }
 
-/// `url` as a span records it: without credentials, query or fragment (a
-/// redirect to an object store carries its signature in the query).
-fn span_url(url: &Url) -> String {
-    let mut url = url.clone();
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.set_query(None);
-    url.set_fragment(None);
-    url.to_string()
-}
-
 /// Request class, selecting the total deadline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestClass {
@@ -441,6 +433,8 @@ pub struct UpstreamHttp {
     /// The proxy repository the requests are for, which the metrics count
     /// them under ([`Self::for_repository`]); `None` counts nothing.
     repository: Option<Arc<str>>,
+    /// How the URLs of its requests are written in spans, errors and logs.
+    urls: UrlRedactor,
 }
 
 impl std::fmt::Debug for UpstreamHttp {
@@ -489,6 +483,7 @@ impl UpstreamHttp {
             proxies: Arc::new(proxies),
             lookup,
             repository: None,
+            urls: UrlRedactor::default(),
         })
     }
 
@@ -525,12 +520,29 @@ impl UpstreamHttp {
 
     /// This client (sharing its connections) for the upstream of proxy
     /// repository `name`: the metrics count its requests, their latency
-    /// and the metadata bytes it reads under that repository.
-    pub fn for_repository(&self, name: &str) -> Self {
+    /// and the metadata bytes it reads under that repository, and what its
+    /// `remote_url` has in its path is masked ([`Self::for_remote`]).
+    pub fn for_repository(&self, name: &str, remote_url: Option<&str>) -> Self {
         UpstreamHttp {
             repository: Some(Arc::from(name)),
+            urls: UrlRedactor::of(remote_url),
             ..self.clone()
         }
+    }
+
+    /// This client (sharing its connections) for the upstream configured as
+    /// `url`, whose path may hold a token: spans and errors mask it
+    /// ([`UrlRedactor`]).
+    pub fn for_remote(&self, url: &str) -> Self {
+        UpstreamHttp {
+            urls: UrlRedactor::of(Some(url)),
+            ..self.clone()
+        }
+    }
+
+    /// How this client writes the URLs of its requests in spans and errors.
+    pub fn urls(&self) -> &UrlRedactor {
+        &self.urls
     }
 
     /// Count `bytes` fetched from the upstream, when this client is a
@@ -603,7 +615,7 @@ impl UpstreamHttp {
             otel.kind = "client",
             otel.status_code = tracing::field::Empty,
             "http.request.method" = %method,
-            "url.full" = parsed.as_ref().map(span_url).as_deref(),
+            "url.full" = parsed.as_ref().map(|url| self.urls.parsed(url)).as_deref(),
             "server.address" = parsed.as_ref().and_then(Url::host_str),
             "forge.repository" = self.repository.as_deref(),
             "http.response.status_code" = tracing::field::Empty,
@@ -693,15 +705,15 @@ impl UpstreamHttp {
                         req.basic_auth(auth.username, Some(auth.password))
                     };
                 } else {
-                    tracing::debug!(url = %hop, "upstream resource is off-origin; not sending proxy credentials");
+                    tracing::debug!(url = %self.urls.url(&hop), "upstream resource is off-origin; not sending proxy credentials");
                 }
             }
             let resp = req
                 .send()
                 .await
                 .map_err(|source| UpstreamError::Transport {
-                    url: hop.clone(),
-                    source,
+                    url: self.urls.url(&hop),
+                    source: source.without_url(),
                 })?;
             let Some(next) = Url::parse(&hop)
                 .ok()
@@ -711,7 +723,7 @@ impl UpstreamHttp {
             };
             if hops == self.config.max_redirects {
                 return Err(UpstreamError::TooManyRedirects {
-                    url: url.to_string(),
+                    url: self.urls.url(url),
                     max: self.config.max_redirects,
                 });
             }
@@ -722,7 +734,7 @@ impl UpstreamHttp {
                 method = reqwest::Method::GET;
                 body = None;
             }
-            tracing::debug!(from = %hop, to = %next, "following upstream redirect");
+            tracing::debug!(from = %self.urls.url(&hop), to = %self.urls.parsed(&next), "following upstream redirect");
             hop = next.into();
         }
     }
@@ -740,7 +752,7 @@ impl UpstreamHttp {
             return Ok(());
         };
         let refused = || UpstreamError::MetadataTarget {
-            url: url.to_string(),
+            url: self.urls.url(url),
         };
         if is_metadata_target(&parsed) {
             return Err(refused());
@@ -810,7 +822,7 @@ impl UpstreamHttp {
             Revalidated::NotFound => Ok(None),
             // Not asked conditionally, so never answered so.
             Revalidated::NotModified(_) => Err(UpstreamError::Status {
-                url: url.to_string(),
+                url: self.urls.url(url),
                 status: reqwest::StatusCode::NOT_MODIFIED,
             }),
         }
@@ -883,7 +895,7 @@ impl UpstreamHttp {
         }
         if !resp.status().is_success() {
             return Err(UpstreamError::Status {
-                url: url.to_string(),
+                url: self.urls.url(url),
                 status: resp.status(),
             });
         }
@@ -894,16 +906,15 @@ impl UpstreamHttp {
             .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"gzip"));
         let limit = limit.min(self.config.max_metadata_bytes);
         let threshold = self.config.spool_memory_bytes;
-        let body = SpooledBody::read(resp, url, limit, threshold).await?;
+        let shown = self.urls.url(url);
+        let body = SpooledBody::read(resp, &shown, limit, threshold).await?;
         self.count_bytes(body.len());
         if !gzip {
             return Ok(Revalidated::Modified(body, validators));
         }
-        let url_owned = url.to_string();
-        let inflated =
-            tokio::task::spawn_blocking(move || body.gunzip(&url_owned, limit, threshold))
-                .await
-                .map_err(|e| UpstreamError::Io(std::io::Error::other(e)))??;
+        let inflated = tokio::task::spawn_blocking(move || body.gunzip(&shown, limit, threshold))
+            .await
+            .map_err(|e| UpstreamError::Io(std::io::Error::other(e)))??;
         Ok(Revalidated::Modified(inflated, validators))
     }
 }
@@ -917,7 +928,8 @@ pub struct SpooledBody {
 
 impl SpooledBody {
     /// Stream `resp` into a spool, failing as soon as more than `limit` bytes
-    /// arrive (or the advertised `Content-Length` already exceeds it).
+    /// arrive (or the advertised `Content-Length` already exceeds it). `url`
+    /// is what the error names, as [`UpstreamHttp::urls`] writes it.
     pub async fn read(
         mut resp: reqwest::Response,
         url: &str,
@@ -938,7 +950,7 @@ impl SpooledBody {
             .await
             .map_err(|source| UpstreamError::Transport {
                 url: url.to_string(),
-                source,
+                source: source.without_url(),
             })?
         {
             len += chunk.len() as u64;

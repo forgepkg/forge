@@ -2196,6 +2196,7 @@ dependencies = [
  "jsonwebtoken",
  "opentelemetry",
  "opentelemetry_sdk",
+ "percent-encoding",
  "rand 0.10.4",
  "reqwest",
  "rsa",

@@ -1582,10 +1582,18 @@ query string or credentials, and the secret in the path of an npm web login
 and the API behind it) and the token in the path of `npm logout` are
 recorded as `{secret}`, there and in the audit line of the request.
 
+An upstream URL can hold a secret in its path as well: some registries take
+their token there (`https://npm.fury.io/<token>/`). Forge cannot tell it from
+a directory, so spans and log lines show every part of the path a proxy's
+`remote_url` or an import's source is configured with as `***`, wherever it
+is in an upstream URL, except for words such as `v3`, `npm` or `index.json`:
+`https://npm.fury.io/***/left-pad`. The host and the rest of the path stay.
+
 **Logs.** With `logs` on, what Forge logs (filtered by `RUST_LOG`, as the
 console log is) is exported too, each record with the trace and span it was
 written in, so a backend links a request's log lines to its trace. The
-console log stays as it is.
+console log stays as it is. In both, an upstream URL is written as in a span:
+without query and credentials, its configured path masked.
 
 ## Traffic statistics
 

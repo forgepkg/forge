@@ -203,7 +203,7 @@ impl RawSource {
         password: Option<PlaintextSecret>,
     ) -> Self {
         RawSource {
-            http,
+            http: http.for_remote(url),
             url: url.trim_end_matches('/').to_string(),
             username,
             password,
@@ -305,7 +305,7 @@ impl RawSource {
         let config = self.http.config();
         let body = SpooledBody::read(
             response,
-            url,
+            &self.http.urls().url(url),
             config.max_metadata_bytes,
             config.spool_memory_bytes,
         )

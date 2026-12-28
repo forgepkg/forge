@@ -214,7 +214,7 @@ async fn download(
         .basic_auth(account_id, Some(license_key.expose_secret()))
         .send()
         .await
-        .map_err(|e| anyhow::anyhow!("cannot reach {base}: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("cannot reach {base}: {}", e.without_url()))?;
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED {
         anyhow::bail!("MaxMind refused the account ID or the license key (401)");
@@ -225,7 +225,7 @@ async fn download(
     }
     let mut archive = Vec::new();
     let mut response = response;
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.without_url())? {
         if archive.len() + chunk.len() > MAX_ARCHIVE_BYTES {
             anyhow::bail!("the {edition} archive is larger than {MAX_ARCHIVE_BYTES} bytes");
         }

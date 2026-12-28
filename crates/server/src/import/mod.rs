@@ -129,6 +129,7 @@ use base64::Engine as _;
 use chrono::{DateTime, Datelike, Utc};
 use forge_core::auth::principal::{AuthMethod, Principal};
 use forge_core::authz::{Level, PackageFilter};
+use forge_core::net::redact::UrlRedactor;
 use forge_core::repo::hosted::HostedWrite;
 use forge_core::repo::proxy::Credentials;
 use forge_core::repo::{DeleteOutcome, ImportOptions, ImportOutcome, RepoKind, WriteError};
@@ -519,10 +520,11 @@ impl ImportWorker {
             return Ok(None);
         };
         let id = import.id;
+        let urls = UrlRedactor::of(Some(&import.url));
         tracing::info!(
             import = id,
             repository_id = import.repository_id,
-            source = %import.url,
+            source = %urls.url(&import.url),
             source_repository = import.source_repository.as_deref(),
             phase = %import.phase,
             "import started"
@@ -567,7 +569,12 @@ impl ImportWorker {
             }
         };
         if import_dao::finish(pool, id, run_id, state, error).await? {
-            tracing::info!(import = id, state, error, "import ended");
+            tracing::info!(
+                import = id,
+                state,
+                error = error.map(|e| urls.text(e)),
+                "import ended"
+            );
         } else {
             tracing::warn!(import = id, "import lease lost before it ended");
         }
@@ -627,7 +634,7 @@ struct Ctx {
     target: Target,
     /// The repository's upload limit.
     limit: u64,
-    /// The source's URL, for the audit trail.
+    /// The source's URL, for the audit trail: as the log shows it.
     source: String,
 }
 
@@ -1005,11 +1012,16 @@ impl Run<'_> {
         };
         Ok(Ctx {
             limit: self.state.upload_limit(&repo),
-            source: url,
+            source: UrlRedactor::of(Some(&url)).url(&url),
             repo,
             principal,
             target,
         })
+    }
+
+    /// `error`, whose text may name the source's URLs, as the log shows it.
+    fn shown(&self, error: &dyn std::fmt::Display) -> String {
+        UrlRedactor::of(Some(&self.import.url)).text(&error.to_string())
     }
 
     /// Stop when the lease is lost or an administrator cancelled.
@@ -1050,7 +1062,7 @@ impl Run<'_> {
             match read().await {
                 Ok(read) => return Ok(read),
                 Err(e) if e.is_transient() && attempt < PAGE_ATTEMPTS => {
-                    tracing::warn!(import = self.import.id, error = %e, attempt, "{what} failed; retrying");
+                    tracing::warn!(import = self.import.id, error = %self.shown(&e), attempt, "{what} failed; retrying");
                     tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
                 }
                 Err(e) => return Err(e),
@@ -1464,7 +1476,7 @@ impl Run<'_> {
             Ok(found) => Ok(found),
             Err(e @ SourceError::Unreachable(_)) => Err(e),
             Err(e) => {
-                tracing::warn!(import = self.import.id, name, error = %e, "import: the source fails on a name");
+                tracing::warn!(import = self.import.id, name, error = %self.shown(&e), "import: the source fails on a name");
                 let error = format!("reading it at the source failed: {e}");
                 Ok(vec![Found::failed(target, name, error)])
             }
@@ -1709,7 +1721,7 @@ impl Run<'_> {
                 Ok(Recorded::Done)
             }
             Err(error) => {
-                tracing::warn!(import = self.import.id, name = %item.name, version = %item.version, %error, "import item failed");
+                tracing::warn!(import = self.import.id, name = %item.name, version = %item.version, error = %self.shown(&error), "import item failed");
                 import_dao::finish_item(pool, item.id, "failed", Some(&error), 0).await?;
                 Ok(Recorded::Failed(format!("{}: {error}", item_label(&item))))
             }
@@ -1780,7 +1792,9 @@ impl Run<'_> {
         if response.content_length().is_some_and(|l| l > ctx.limit) {
             return Err(WriteError::TooLarge { limit: ctx.limit }.to_string());
         }
-        let body = response.bytes_stream().map_err(std::io::Error::other);
+        let body = response
+            .bytes_stream()
+            .map_err(|e| std::io::Error::other(e.without_url()));
         let staged = self
             .state
             .cas
@@ -2158,7 +2172,9 @@ impl Run<'_> {
         if response.content_length().is_some_and(|l| l > ctx.limit) {
             return Err(WriteError::TooLarge { limit: ctx.limit }.to_string());
         }
-        let body = response.bytes_stream().map_err(std::io::Error::other);
+        let body = response
+            .bytes_stream()
+            .map_err(|e| std::io::Error::other(e.without_url()));
         let staged = self
             .state
             .cas
@@ -2300,7 +2316,9 @@ impl Run<'_> {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string)
         });
-        let body = response.bytes_stream().map_err(std::io::Error::other);
+        let body = response
+            .bytes_stream()
+            .map_err(|e| std::io::Error::other(e.without_url()));
         let staged = file_store::stage(&files, body, ctx.limit)
             .await
             .map_err(|e| e.message())?;
@@ -2593,7 +2611,7 @@ async fn package_versions(feed: &Feed, id: &str, named: bool) -> Result<Vec<Foun
         Ok(metadata) => metadata,
         Err(e) if e.is_transient() => return Err(e),
         Err(e) => {
-            tracing::warn!(id, error = %e, "import: the feed's registration is unreadable");
+            tracing::warn!(id, error = %feed.urls().text(&e.to_string()), "import: the feed's registration is unreadable");
             Vec::new()
         }
     };
