@@ -156,7 +156,8 @@ function RepoBrowse() {
       if (!here) return
       setSyncedQ(input)
       void navigate({
-        search: { q: input, prerelease, skip: 0 },
+        // Over the rest of the URL: the Connect tab may be open by now.
+        search: (prev) => ({ ...prev, q: input, prerelease, skip: 0 }),
         replace: true,
       })
     }, 300)

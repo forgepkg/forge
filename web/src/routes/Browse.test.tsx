@@ -422,6 +422,23 @@ describe('RepoBrowse (per-repo search)', () => {
     expect(router.state.location.search).toMatchObject({ view: 'connect' })
   })
 
+  it('stays on Connect when a typed search is still on its way to the URL', async () => {
+    mockApi(() => jsonResponse(page(1, ['Alpha'])))
+    const user = userEvent.setup()
+    const router = await renderBrowse('/repos/internal')
+
+    await user.type(await screen.findByLabelText('Search packages'), 'alp')
+    await user.click(screen.getByRole('tab', { name: 'Connect' }))
+    await waitFor(() => expect(router.state.location.search).toMatchObject({ q: 'alp' }))
+
+    expect(router.state.location.search).toMatchObject({ view: 'connect' })
+    expect(screen.getByRole('region', { name: 'Connect' })).toBeInTheDocument()
+
+    await user.click(screen.getByRole('tab', { name: 'Packages' }))
+    expect(await screen.findByLabelText('Search packages')).toHaveValue('alp')
+    expect(router.state.location.search).toMatchObject({ q: 'alp' })
+  })
+
   it('offers to look up upstream what a proxy has not cached, and opens it', async () => {
     mockApi(() => jsonResponse(page(0, [])))
     const base = fetchMock.getMockImplementation()!
