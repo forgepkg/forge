@@ -2259,6 +2259,13 @@ async fn browse_images_pages_past_5000_and_searches_case_insensitively() {
             browse_image_page(&srv, &session, &format!("repo={name}&skip=5002&take=2")).await;
         assert_eq!(page["items"][0]["image"], "team/app-05002");
         assert_eq!(page["items"].as_array().unwrap().len(), total - 5002);
+        assert_eq!(page["items"][0]["tag_count"], 0);
+        if name == &group {
+            // A page counts each image in the member it is listed from.
+            assert_eq!(page["items"][1]["image"], "team/other");
+            assert_eq!(page["items"][1]["tag_count"], 1);
+            assert_eq!(page["items"][1]["manifest_count"], 1);
+        }
         for q in ["team/app-0500", "Team/App-0500", "TEAM/APP-0500"] {
             let page =
                 browse_image_page(&srv, &session, &format!("repo={name}&q={q}&take=2")).await;
