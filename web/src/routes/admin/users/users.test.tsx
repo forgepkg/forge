@@ -31,6 +31,8 @@ import { searchOptions } from '~/lib/search'
  *    each after a confirmation saying what happens, and the list and the page
  *    show the new status at once; a refused deactivation (409 for the last
  *    active admin) shows the server's reason and changes nothing;
+ *  - the user page moves an account whose trusted-header realm was deleted to
+ *    another one, and offers that to no other account;
  *  - delete-user invalidates the list, its confirmation suggests deactivating
  *    instead, and a refused delete (409 for the last active admin) shows the
  *    server's reason;
@@ -825,6 +827,79 @@ describe('admin users', () => {
     expect(
       screen.getByRole('dialog', { name: 'Deactivate frank@example.com?' }),
     ).toHaveTextContent(/Their invitation is revoked/)
+  })
+
+  const proxyRealms = [
+    { id: 1, kind: 'local', name: 'local', enabled: true, priority: 0, config: {} },
+    { id: 9, kind: 'trusted_header', name: 'proxy', enabled: true, priority: 1, config: {} },
+  ]
+
+  it('moves an account whose trusted-header realm was deleted to another one', async () => {
+    const patches: unknown[] = []
+    const alice = { id: 2, username: 'alice', auth_source: 'trusted-header' }
+    let users = [user({ ...alice, realm: null })]
+    mockApi({
+      get users() {
+        return users
+      },
+      realms: proxyRealms,
+      onSetActive: (_id, body) => {
+        patches.push(body)
+        users = [user({ ...alice, realm: 'proxy' })]
+        return json(users[0])
+      },
+    })
+    const u = userEvent.setup()
+    await renderAt('/manage/users/2')
+
+    const account = await screen.findByRole('region', { name: 'Account' })
+    expect(account).toHaveTextContent(/its trusted-header realm was deleted/)
+    const form = screen.getByRole('form', { name: 'Trusted-header realm' })
+    const submit = within(form).getByRole('button', { name: 'Move to this realm' })
+    expect(submit).toBeDisabled()
+    await within(form).findByRole('option', { name: 'proxy' })
+    // Only trusted-header realms name such an account.
+    expect(within(form).queryByRole('option', { name: 'local' })).toBeNull()
+    await u.selectOptions(within(form).getByLabelText('New realm'), 'proxy')
+    await u.click(submit)
+
+    expect(await screen.findByText(/Moved alice to proxy/)).toBeInTheDocument()
+    expect(patches).toEqual([{ realm: 'proxy' }])
+    expect(screen.queryByRole('form', { name: 'Trusted-header realm' })).toBeNull()
+    expect(within(account).getByText('alice is active and can sign in.')).toBeInTheDocument()
+  })
+
+  it('shows why a move to another realm was refused', async () => {
+    mockApi({
+      users: [user({ id: 2, username: 'alice', auth_source: 'trusted-header', realm: null })],
+      realms: proxyRealms,
+      onSetActive: () => new Response('the account has a realm', { status: 409 }),
+    })
+    const u = userEvent.setup()
+    await renderAt('/manage/users/2')
+
+    const form = await screen.findByRole('form', { name: 'Trusted-header realm' })
+    await within(form).findByRole('option', { name: 'proxy' })
+    await u.selectOptions(within(form).getByLabelText('New realm'), 'proxy')
+    await u.click(within(form).getByRole('button', { name: 'Move to this realm' }))
+    expect(await within(form).findByText('the account has a realm')).toBeInTheDocument()
+  })
+
+  it('offers no other realm to an account that has one, or signs in otherwise', async () => {
+    mockApi({
+      users: [
+        user({ id: 2, username: 'alice', auth_source: 'trusted-header', realm: 'proxy' }),
+        user({ id: 3, username: 'bob', realm: null }),
+        user({ id: 4, username: 'carol', auth_source: 'upstream-basic', realm: null }),
+      ],
+      realms: proxyRealms,
+    })
+    const router = await renderAt('/manage/users/2')
+    for (const id of ['2', '3', '4']) {
+      await router.navigate({ to: '/manage/users/$userId', params: { userId: id } })
+      await screen.findByRole('region', { name: 'Account' })
+      expect(screen.queryByRole('form', { name: 'Trusted-header realm' })).toBeNull()
+    }
   })
 
   it('delete-user suggests deactivating an account that should be kept', async () => {

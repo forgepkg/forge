@@ -12,6 +12,7 @@ import {
 import { ApiError } from '~/lib/httpClient'
 import {
   authSourceLabel,
+  isOrphanedTrustedHeaderAccount,
   isServiceAccount,
   isTrustedHeaderAccount,
   type IssuedInvitation,
@@ -25,6 +26,7 @@ import {
   useReauthUser,
   useRevokeInvitation,
   useSetUserActive,
+  useSetUserRealm,
   useUsers,
 } from '~/queries/useUsers'
 import { useMe } from '~/queries/useMe'
@@ -34,6 +36,7 @@ import {
   useSetTokenScope,
   useTokens,
 } from '~/queries/useTokens'
+import { useRealms } from '~/queries/useRealms'
 import { useRepositories } from '~/queries/useRepositories'
 import { useBrowseRepos } from '~/queries/useBrowseRepos'
 import {
@@ -122,7 +125,8 @@ const ADD_STRIP = 'grid gap-4 border-b border-line px-5 py-4'
  * password from here. An invited account (its user has not chosen a password
  * yet) shows its invitation, which can be resent, copied as a link (shown
  * once), revoked, or accepted for the user with a password the
- * administrator sets. The account section on top deactivates, reactivates and
+ * administrator sets. An account whose trusted-header realm was deleted is
+ * moved to another one here. The account section on top deactivates, reactivates and
  * signs the user out everywhere.
  */
 function UserPage() {
@@ -137,6 +141,8 @@ function UserPage() {
   // The user whose invitation was just accepted here: its panel is gone,
   // and this says what happened instead.
   const [acceptedFor, setAcceptedFor] = useState<number | null>(null)
+  // Likewise the user just moved to another trusted-header realm.
+  const [movedFor, setMovedFor] = useState<number | null>(null)
 
   if (user && isServiceAccount(user)) {
     return (
@@ -187,6 +193,15 @@ function UserPage() {
         <Notice tone="ok" role="status">
           Invitation accepted: {user.username} signs in with the password you set. Pass it on
           through a channel you trust; the invitation link no longer works.
+        </Notice>
+      )}
+      {user && isOrphanedTrustedHeaderAccount(user) && (
+        <OrphanedRealm key={user.id} user={user} onMoved={() => setMovedFor(user.id)} />
+      )}
+      {user?.realm && movedFor === user.id && (
+        <Notice tone="ok" role="status">
+          Moved {user.username} to {user.realm}: the headers of its proxy name the account from
+          the next request.
         </Notice>
       )}
       {user?.captured_password_at && <KeptPassword user={user} />}
@@ -964,6 +979,7 @@ function UserAccount({ user }: { user: UserView }) {
   const self = me.data?.user.id === user.id
   const invited = user.status === 'invited' || user.status === 'invitation_expired'
   const forwarded = user.auth_source === 'upstream-basic'
+  const orphaned = isOrphanedTrustedHeaderAccount(user)
   const error = setActive.error ?? reauth.error
   const pending = setActive.isPending || reauth.isPending
   const liveTokens = tokens.data?.filter((t) => tokenStatus(t) === 'active').length
@@ -1008,7 +1024,9 @@ function UserAccount({ user }: { user: UserView }) {
           ? `${user.username} is inactive: every sign-in is refused, and their tokens are suspended, not revoked.`
           : invited
             ? `${user.username} is active but has not chosen a password yet, so they cannot sign in.`
-            : `${user.username} is active and can sign in.`
+            : orphaned
+              ? `${user.username} is active, but its trusted-header realm was deleted: only its API tokens authenticate it.`
+              : `${user.username} is active and can sign in.`
       }
       footer={
         user.active ? (
@@ -1103,6 +1121,63 @@ function reactivateConsequence(live: number | undefined): string {
         ? 'their 1 unrevoked token works'
         : `their ${live} unrevoked tokens work`
   return `The user can sign in again, and ${tokens} again. Revoke any that should not under Tokens before you reactivate.`
+}
+
+/**
+ * An account whose trusted-header realm was deleted, and its move to another
+ * trusted-header realm (`PATCH /admin/users/{id}` with `realm`). A realm
+ * created again under the same name is another realm, so it does not name the
+ * account until then.
+ */
+function OrphanedRealm({ user, onMoved }: { user: UserView; onMoved: () => void }) {
+  const realms = useRealms()
+  const move = useSetUserRealm()
+  const [realm, setRealm] = useState('')
+  const candidates = (realms.data ?? []).filter((r) => r.kind === 'trusted_header')
+
+  return (
+    <Panel
+      as="form"
+      onSubmit={(e: React.FormEvent) => {
+        e.preventDefault()
+        if (realm === '') return
+        move.mutate({ id: user.id, realm }, { onSuccess: onMoved })
+      }}
+      title="Trusted-header realm"
+      description="The realm this account belonged to was deleted, so no proxy's headers name it: not even those of a realm created again with the same name."
+      footer={
+        <Button type="submit" variant="primary" disabled={move.isPending || realm === ''}>
+          {move.isPending ? 'Moving…' : 'Move to this realm'}
+        </Button>
+      }
+    >
+      <div className="fg-form">
+        <SelectField
+          label="New realm"
+          value={realm}
+          onChange={(e) => setRealm(e.target.value)}
+          description={
+            realms.data && candidates.length === 0
+              ? 'There is no trusted-header realm: create one under Authentication first.'
+              : `Whoever its proxy names ${user.username} gets this account, with its roles, grants and tokens. Choose the realm whose proxy names the same person.`
+          }
+        >
+          <option value="">Choose a realm…</option>
+          {candidates.map((r) => (
+            <option key={r.id} value={r.name}>
+              {r.name}
+            </option>
+          ))}
+        </SelectField>
+      </div>
+      {realms.isError && (
+        <InlineError>
+          Could not load the realms: {realms.error.body || realms.error.message}
+        </InlineError>
+      )}
+      {move.isError && <InlineError>{move.error.body || move.error.message}</InlineError>}
+    </Panel>
+  )
 }
 
 /**

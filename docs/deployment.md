@@ -1286,6 +1286,18 @@ What Forge believes, and when:
 - A feed request the named account may not make is challenged like an
   anonymous one (401 with `WWW-Authenticate: Basic`), so a client with
   credentials of its own, such as NuGet, sends them.
+- **Deleting the realm** keeps its accounts, with their roles, grants and
+  tokens, but no headers name them any more. A realm created again, even with
+  the same name and headers, is another realm and does not take them over:
+  with `auto_provision` too, a request naming one of them names nobody. Move
+  each account to the new realm on its page (**Admin → Users → \<user> →
+  Trusted-header realm**, or `PATCH /admin/users/{id}` with `{"realm":
+  "<name>"}`; a service account's realm is set on its own page). Whoever the
+  new realm's proxy names so gets the account, so choose a realm whose proxy
+  names the same people. Only a user whose trusted-header realm was deleted
+  moves, and only to a trusted-header realm; any other user's realm is how
+  they sign in, and changing it is a 409. To change a realm's headers or
+  secret, edit it instead of creating it again.
 - When the realm last named each account is kept, written at most once a
   minute: **Admin → Service accounts** shows it as the account's last use.
 - Forge answers every feed and registry request the headers authenticated

@@ -19,7 +19,9 @@ import type { AccessLevel } from '~/api/rbac'
  *    (`{"active": false}` deactivates, `true` reactivates); the server
  *    refuses deactivating the last active administrator with 409. For a
  *    service account it also sets the `description` and the trusted-header
- *    `realm` that names it (`null`: none).
+ *    `realm` that names it (`null`: none). A user's `realm` moves an orphan
+ *    of a deleted trusted-header realm to another one, and is refused (409)
+ *    for every other user.
  *  - A service account (`kind: 'service'`, #508) stands for a machine or a
  *    network: nobody signs in to it. It has no password, invitation or
  *    email, never holds `admin`, and authenticates with the tokens an
@@ -128,6 +130,18 @@ export function isServiceAccount(user: Pick<UserView, 'kind'>): boolean {
 /** Whether `user` is an account of a trusted-header realm. */
 export function isTrustedHeaderAccount(user: Pick<UserView, 'auth_source'>): boolean {
   return user.auth_source === 'trusted-header'
+}
+
+/**
+ * Whether `user` is a person's account whose trusted-header realm was
+ * deleted: no realm's headers name it until it is moved to another one
+ * (`setUserRealm`). Every other such account has a `realm`; an older server
+ * sends none at all.
+ */
+export function isOrphanedTrustedHeaderAccount(
+  user: Pick<UserView, 'auth_source' | 'realm'>,
+): boolean {
+  return isTrustedHeaderAccount(user) && user.realm === null
 }
 
 /**
@@ -284,6 +298,15 @@ export function convertUserToLocal(id: number): Promise<UserView> {
  */
 export function setUserActive(id: number, active: boolean): Promise<UserView> {
   return httpClient.patch<UserView>(`/admin/users/${id}`, { active })
+}
+
+/**
+ * `PATCH /admin/users/{id}` — move an orphan of a deleted trusted-header
+ * realm to the trusted-header realm named `realm`; answers the updated view.
+ * 409 when the account is no such orphan (any more).
+ */
+export function setUserRealm(id: number, realm: string): Promise<UserView> {
+  return httpClient.patch<UserView>(`/admin/users/${id}`, { realm })
 }
 
 /** `PATCH /admin/users/{id}` — a service account's description and realm. */

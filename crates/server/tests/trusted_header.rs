@@ -72,6 +72,17 @@ async fn create_realm_with(
     new_account_access: Option<&str>,
 ) -> Realm {
     let n = common::unique();
+    create_realm_named(srv, &n.to_string(), auto_provision, new_account_access).await
+}
+
+/// [`create_realm_with`] with the realm's name and headers made from `n`: the
+/// same `n` again makes the realm again, after it was deleted.
+async fn create_realm_named(
+    srv: &TestServer,
+    n: &str,
+    auto_provision: bool,
+    new_account_access: Option<&str>,
+) -> Realm {
     let (user_header, secret_header) = (format!("X-User-{n}"), format!("X-Proxy-Secret-{n}"));
     let mut config = json!({
         "username_header": user_header,
@@ -984,4 +995,180 @@ async fn a_request_with_its_own_credential_is_no_use_of_the_account_the_headers_
         used(&srv, office_id).await,
         "the headers beside their own registry token"
     );
+}
+
+/// `PATCH /admin/users/{id}` with `body`, as the administrator: the status,
+/// and the body (JSON or text).
+async fn patch_user(srv: &TestServer, id: i64, body: Value) -> (StatusCode, Value) {
+    let (u, p) = srv.admin_basic();
+    me(srv
+        .client()
+        .patch(format!("{}/admin/users/{id}", srv.base_url))
+        .basic_auth(&u, Some(&p))
+        .json(&body))
+    .await
+}
+
+/// Delete `realm` through the admin API.
+async fn delete_realm(srv: &TestServer, realm: &Realm) {
+    let (u, p) = srv.admin_basic();
+    let resp = srv
+        .client()
+        .delete(format!("{}/admin/realms/{}", srv.base_url, realm.id))
+        .basic_auth(&u, Some(&p))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204);
+}
+
+/// A realm deleted and created again with the same headers is another realm:
+/// its accounts are orphans it does not name, until an administrator moves
+/// each to it (#611). The account keeps its roles and tokens, and is no more
+/// an administrator than before.
+#[tokio::test]
+async fn an_orphan_of_a_deleted_realm_is_moved_to_the_realm_created_again() {
+    let srv = proxied().await;
+    let n = common::unique().to_string();
+    let old = create_realm_named(&srv, &n, true, None).await;
+    let alice = format!("alice{n}@example.com");
+    let id = create_account(&srv, &old, &alice, "writer").await;
+    let (u, p) = srv.admin_basic();
+    let resp = srv
+        .client()
+        .post(format!("{}/admin/users/{id}/tokens", srv.base_url))
+        .basic_auth(&u, Some(&p))
+        .json(&json!({"name": "ci"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    let token: Value = resp.json().await.unwrap();
+    let secret = token["token"].as_str().unwrap().to_string();
+
+    delete_realm(&srv, &old).await;
+    let new = create_realm_named(&srv, &n, true, None).await;
+    assert_ne!(new.id, old.id);
+    // The name is taken by the orphan, which the new realm never adopts on
+    // its own.
+    assert_eq!(
+        me(new.named(me_request(&srv), &alice)).await,
+        (StatusCode::UNAUTHORIZED, json!(ANONYMOUS))
+    );
+
+    let (status, view) = patch_user(&srv, id, json!({"realm": new.name})).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["realm"], json!(new.name));
+    assert_eq!(view["auth_source"], json!("trusted-header"));
+
+    let (status, body) = me(new.named(me_request(&srv), &alice)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["user"]["id"], json!(id));
+    assert_eq!(body["is_admin"], json!(false));
+    assert_eq!(roles_of(&srv, id).await, ["writer"]);
+    let (status, body) = me(me_request(&srv).header("X-NuGet-ApiKey", &secret)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["user"]["id"], json!(id));
+
+    // Moved, it is still an account of a trusted-header realm: never an
+    // administrator.
+    let resp = srv
+        .client()
+        .put(format!("{}/admin/users/{id}/roles", srv.base_url))
+        .basic_auth(&u, Some(&p))
+        .json(&json!({"role": "admin"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+}
+
+/// Only an orphan of a deleted trusted-header realm moves, and only to a
+/// trusted-header realm: another realm would change who signs in as any other
+/// user (#611).
+#[tokio::test]
+async fn only_an_orphan_moves_and_only_to_a_trusted_header_realm() {
+    let srv = proxied().await;
+    let n = common::unique();
+    let gone = create_realm(&srv, false).await;
+    let first = create_realm(&srv, false).await;
+    let second = create_realm(&srv, false).await;
+    let carol = format!("carol{n}@example.com");
+    let kept = create_account(&srv, &first, &carol, "reader").await;
+    let bob = format!("bob{n}@example.com");
+    let orphan = create_account(&srv, &gone, &bob, "reader").await;
+    let local =
+        forge_db::user_dao::find_user_by_username(&srv.pool, srv.admin_user.as_deref().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+    let mut others = vec![local.id, kept];
+    // Orphans too, but of a realm that signs its accounts in otherwise.
+    for source in ["oidc", "upstream-basic"] {
+        let user = forge_db::user_dao::insert_user(
+            &srv.pool,
+            forge_db::user_dao::NewUser {
+                username: format!("{source}{n}@example.com"),
+                password_hash: None,
+                active: true,
+                auth_source: source.into(),
+                external_subject: Some(format!("sub-{n}")),
+            },
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE app_user SET realm_orphaned = true WHERE id = $1")
+            .bind(user.id)
+            .execute(&srv.pool)
+            .await
+            .unwrap();
+        others.push(user.id);
+    }
+    delete_realm(&srv, &gone).await;
+
+    for id in others {
+        let (status, body) = patch_user(&srv, id, json!({"realm": second.name})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{id}: {body}");
+    }
+    let (status, _) = me(first.named(me_request(&srv), &carol)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // No realm, a description, or a name of no trusted-header realm.
+    for (body, expected) in [
+        (json!({"realm": null}), StatusCode::CONFLICT),
+        (
+            json!({"realm": first.name, "description": "x"}),
+            StatusCode::CONFLICT,
+        ),
+        (json!({"realm": "local"}), StatusCode::BAD_REQUEST),
+        (json!({"realm": gone.name}), StatusCode::BAD_REQUEST),
+    ] {
+        let (status, answer) = patch_user(&srv, orphan, body.clone()).await;
+        assert_eq!(status, expected, "{body}: {answer}");
+    }
+
+    // Two administrators at once: one move wins, the other is refused.
+    let (a, b) = tokio::join!(
+        patch_user(&srv, orphan, json!({"realm": first.name})),
+        patch_user(&srv, orphan, json!({"realm": second.name})),
+    );
+    let (winner, loser) = match (a.0, b.0) {
+        (StatusCode::OK, StatusCode::CONFLICT) => (&first, &second),
+        (StatusCode::CONFLICT, StatusCode::OK) => (&second, &first),
+        _ => panic!("one move wins: {a:?} {b:?}"),
+    };
+    let (status, body) = me(winner.named(me_request(&srv), &bob)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["user"]["id"], json!(orphan));
+    assert_eq!(
+        me(loser.named(me_request(&srv), &bob)).await,
+        (StatusCode::UNAUTHORIZED, json!(ANONYMOUS))
+    );
+
+    // A refused move applies nothing else of the request.
+    let body = json!({"realm": loser.name, "active": false});
+    let (status, _) = patch_user(&srv, orphan, body).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = me(winner.named(me_request(&srv), &bob)).await;
+    assert_eq!(status, StatusCode::OK);
 }
