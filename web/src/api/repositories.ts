@@ -16,9 +16,10 @@ import { httpClient } from '~/lib/httpClient'
  *    TTLs) are cleared by an explicit `null`. `kind` / `format` are not
  *    updatable.
  *  - Docker repositories (`format: "docker"`, served at `/v2/`) carry their
- *    own options — `host`, `immutable_tags`, `latest_mutable`,
- *    `mutable_tags`, `writable_member` — which the server refuses on a NuGet repository (and
- *    `package_delay_seconds` / `allow_redeploy` on a docker one). Raw
+ *    own options — `host`, `additional_names`, `immutable_tags`,
+ *    `latest_mutable`, `mutable_tags`, `writable_member` — which the server
+ *    refuses on a NuGet repository (and `package_delay_seconds` /
+ *    `allow_redeploy` on a docker one). Raw
  *    repositories (`format: "raw"`, served at `/repository/`) likewise —
  *    `deployment_policy`, `content_disposition`, `max_age_seconds`. npm
  *    repositories (`format: "npm"`, served at `/repository/`) take a hosted
@@ -80,6 +81,11 @@ export interface RepoView {
    * answers on at the root (`<host>/<image>`). `null` when unset / NuGet.
    */
   host: string | null
+  /**
+   * Docker: names its images are reachable under by path next to `name`
+   * (`<server>/<additional name>/<image>`). Empty when none / NuGet.
+   */
+  additional_names?: string[]
   /** Hosted docker: a pushed tag may not be moved to another manifest. */
   immutable_tags: boolean
   /** Hosted docker with `immutable_tags`: `latest` may still be moved. */
@@ -175,6 +181,8 @@ export interface CreateRepo {
   // Docker fields (refused for NuGet repositories):
   /** Any docker kind: a DNS name the repository answers on by itself. */
   host?: string
+  /** Any docker kind: names its images are reachable under next to `name`. */
+  additional_names?: string[]
   /** Hosted docker only. */
   immutable_tags?: boolean
   /** Hosted docker only (meaningful with `immutable_tags`). */
@@ -225,6 +233,8 @@ export interface UpdateRepo {
   reserved_prefixes?: string[]
   /** Docker only; `null` clears it. */
   host?: string | null
+  /** Docker only; replaces the whole list (`[]` clears it). */
+  additional_names?: string[]
   /** Hosted docker only. */
   immutable_tags?: boolean
   /** Hosted docker only. */

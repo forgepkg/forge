@@ -32,6 +32,11 @@ repository in the image name:
   Forge repository, the rest the image.
   `forge.example.com/docker-hosted/team/app:1.2` is the image `team/app` in
   the repository `docker-hosted`.
+- **By an additional name** (optional): a repository's `additional_names`
+  (`"additional_names": ["registry"]`, *Additional names* in the web UI) work
+  in the place of its name, for pulls and pushes: a group `docker-group`
+  also serves `forge.example.com/registry/team/app:1.2`. See
+  [Additional names](#additional-names).
 - **By host** (optional): a repository with a `host`
   (`"host": "docker.example.com"`) also answers at the root of that host, so
   its images keep short names: `docker.example.com/team/app:1.2`. Point the
@@ -61,6 +66,37 @@ grammar, with `/` between components.
 
 Nexus-style per-repository connector ports are not supported: they are
 awkward behind an Ingress.
+
+### Additional names
+
+A docker repository of any kind can have up to 20 additional names, set in
+**Admin → Repositories** (*Registry addresses*) or with the admin API. The
+list replaces the stored one; `[]` clears it:
+
+```bash
+curl -u admin@example.com:<admin-token> -X PUT -H 'content-type: application/json' \
+  https://forge.example.com/admin/repositories/docker-group \
+  -d '{"additional_names":["registry"]}'
+docker pull forge.example.com/registry/team/app:1.2
+```
+
+- It is one repository under several names: the images, the grants, the
+  retention and the traffic statistics are the same, and a push to a group
+  goes to its `writable_member` under each of them.
+- An additional name follows the rules of a docker repository's name. It
+  belongs to one repository: Forge refuses one (`409`) that is the name or an
+  additional name of another repository, of any format, and refuses to create
+  a repository with that name or to rename one to it.
+- A registry token names the image as the client wrote it, so a token for
+  `registry/team/app` is refused for `docker-group/team/app`. Clients
+  ask for the one they need.
+- To rename a repository without breaking the clients that use the old name,
+  keep it as an additional one:
+  `{"name":"registry","additional_names":["docker-group"]}`.
+- They only work in image names. The web UI, the admin and browse APIs,
+  grants and the scopes of API tokens (`repository:<name>`) use the
+  repository's own name. On a repository's own `host`, image names start with
+  no repository name at all.
 
 ## Logging in
 

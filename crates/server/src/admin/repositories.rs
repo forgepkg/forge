@@ -22,10 +22,11 @@ use axum::response::{IntoResponse, Json, Response};
 use forge_core::format::Format;
 use forge_core::net::ssrf::validate_url;
 use forge_db::model::{
-    DeploymentPolicy, PackageDelayOverride, RepoKind, Repository, CONTENT_DISPOSITION_KEY,
-    DEPLOYMENT_POLICY_KEY, DOCKER_HOST_KEY, FORMAT_OPTIONS_KEY, IMMUTABLE_TAGS_KEY,
-    LATEST_MUTABLE_KEY, MAX_AGE_SECONDS_KEY, MAX_UPLOAD_BYTES_KEY, MUTABLE_TAGS_KEY, NUGET_FORMAT,
-    PACKAGE_DELAY_OVERRIDES_KEY, PREFER_HOSTED_KEY, RESERVED_PREFIXES_KEY, WRITABLE_MEMBER_ID_KEY,
+    DeploymentPolicy, PackageDelayOverride, RepoKind, Repository, ADDITIONAL_NAMES_KEY,
+    CONTENT_DISPOSITION_KEY, DEPLOYMENT_POLICY_KEY, DOCKER_HOST_KEY, FORMAT_OPTIONS_KEY,
+    IMMUTABLE_TAGS_KEY, LATEST_MUTABLE_KEY, MAX_AGE_SECONDS_KEY, MAX_UPLOAD_BYTES_KEY,
+    MUTABLE_TAGS_KEY, NUGET_FORMAT, PACKAGE_DELAY_OVERRIDES_KEY, PREFER_HOSTED_KEY,
+    RESERVED_PREFIXES_KEY, WRITABLE_MEMBER_ID_KEY,
 };
 use forge_db::repository_dao::{self, NewRepository, RepositoryUpdate};
 use forge_db::{component_dao, oci_dao, raw_dao};
@@ -66,6 +67,9 @@ pub struct RepoView {
     /// Docker: the host name this repository also answers on by itself
     /// (see [`Repository::docker_host`]).
     pub host: Option<String>,
+    /// Docker: the names its images are reachable under by path, next to
+    /// `name` (see [`Repository::additional_names`]).
+    pub additional_names: Vec<String>,
     /// Hosted docker: pushed tags may not be moved.
     pub immutable_tags: bool,
     /// Hosted docker with immutable tags: `latest` may still be moved.
@@ -119,6 +123,7 @@ impl RepoView {
             prefer_hosted: r.prefer_hosted(),
             reserved_prefixes: r.reserved_prefixes(),
             host: r.docker_host().map(str::to_string),
+            additional_names: r.additional_names(),
             immutable_tags: r.immutable_tags(),
             latest_mutable: r.immutable_tags() && r.latest_mutable(),
             mutable_tags: if r.immutable_tags() {
@@ -200,6 +205,10 @@ pub struct CreateRepo {
     /// (host-based routing: `<host>/<image>` instead of `<server>/<repo>/<image>`).
     #[serde(default)]
     pub host: Option<String>,
+    /// Docker only: names its images are reachable under by path next to
+    /// `name` (`<server>/<additional name>/<image>`).
+    #[serde(default)]
+    pub additional_names: Option<Vec<String>>,
     /// Hosted docker only: refuse to move an existing tag (default off).
     #[serde(default)]
     pub immutable_tags: Option<bool>,
@@ -264,6 +273,9 @@ pub struct CreateRepo {
 ///   `mutable_tags`: a list replaces the whole list) and are refused on other
 ///   formats; a docker or package group's `writable_member` too (`null`
 ///   clears).
+/// * `additional_names` (docker only): absent = keep, a list replaces the
+///   whole list (`[]` clears it). The repository's own name is left out of
+///   it, so a rename to one of them takes it off the list.
 /// * `max_upload_bytes` (hosted only): `null` clears it, back to the default
 ///   of the repository's format.
 /// * Raw options (`content_disposition`, `max_age_seconds`) are refused on
@@ -299,6 +311,8 @@ pub struct UpdateRepo {
     /// Docker only; `null` clears it.
     #[serde(default, deserialize_with = "double_option")]
     pub host: Option<Option<String>>,
+    /// Docker only; replaces the whole list (`[]` clears it).
+    pub additional_names: Option<Vec<String>>,
     /// Hosted docker only.
     pub immutable_tags: Option<bool>,
     /// Hosted docker only.
@@ -631,6 +645,62 @@ fn normalize_docker_host(raw: &str, base_urls: &BaseUrls) -> Result<String, Stri
     Ok(host)
 }
 
+/// Most additional names a docker repository may carry.
+const MAX_ADDITIONAL_NAMES: usize = 20;
+
+/// Validate a docker repository's `additional_names`, each like a
+/// repository name (`valid_image_name`: the image name grammar, as image
+/// names start with it), and drop repeated ones. Whether another repository
+/// has one is checked when they are stored ([`names_taken`]).
+fn normalize_additional_names(
+    given: &[String],
+    valid_image_name: impl Fn(&str) -> bool,
+) -> Result<Vec<String>, String> {
+    if given.len() > MAX_ADDITIONAL_NAMES {
+        return Err(format!(
+            "at most {MAX_ADDITIONAL_NAMES} additional_names are allowed"
+        ));
+    }
+    let mut names: Vec<String> = Vec::with_capacity(given.len());
+    for name in given.iter().map(|name| name.trim()) {
+        validate_repo_name(name).map_err(|e| format!("additional_names: {e}"))?;
+        if !valid_image_name(name) {
+            return Err(format!(
+                "additional_names: invalid name {name:?}: image names start with it, so use \
+                 lowercase letters and digits, separated by '.', '_', '__' or '-'"
+            ));
+        }
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    }
+    Ok(names)
+}
+
+/// The refusal (409) of storing `repo` as written in this transaction, when
+/// another repository already answers to its name or to one of its
+/// additional names. The transaction holds
+/// [`repository_dao::lock_repository_names`].
+async fn names_taken(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    repo: &Repository,
+) -> Result<(), Response> {
+    let mut names = vec![repo.name.clone()];
+    names.extend(repo.additional_names());
+    match repository_dao::find_name_conflict(&mut **tx, repo.id, &names).await {
+        Ok(None) => Ok(()),
+        Ok(Some(taken)) => Err((
+            StatusCode::CONFLICT,
+            format!(
+                "the name {:?} is taken: repository {:?} has it as its name or an additional name",
+                taken.name, taken.repository
+            ),
+        )
+            .into_response()),
+        Err(e) => Err(db_error(e)),
+    }
+}
+
 /// A group's `writable_member`: an existing hosted repository of the
 /// group's `format`, whose id is stored. It must be a member of the existing
 /// group `group`; a group being created (`None`) has no members yet, and
@@ -790,6 +860,7 @@ pub async fn create(State(state): State<AppState>, Json(body): Json<CreateRepo>)
         &body.name,
         DockerOptions {
             host: body.host.clone().map(Some),
+            additional_names: body.additional_names.clone(),
             immutable_tags: body.immutable_tags,
             latest_mutable: body.latest_mutable,
             mutable_tags: body.mutable_tags.clone(),
@@ -961,6 +1032,9 @@ pub async fn create(State(state): State<AppState>, Json(body): Json<CreateRepo>)
         Ok(tx) => tx,
         Err(e) => return db_error(e),
     };
+    if let Err(e) = repository_dao::lock_repository_names(&mut *tx).await {
+        return db_error(e);
+    }
     let repo = match repository_dao::insert_repository(&mut *tx, new).await {
         Ok(r) => r,
         Err(e) if is_host_conflict(&e) => {
@@ -975,6 +1049,9 @@ pub async fn create(State(state): State<AppState>, Json(body): Json<CreateRepo>)
         }
         Err(e) => return db_error(e),
     };
+    if let Err(resp) = names_taken(&mut tx, &repo).await {
+        return resp;
+    }
     let sealed = match &body.upstream_password {
         Some(pw) => {
             if let Err(resp) =
@@ -1148,6 +1225,8 @@ fn format_options(
 /// `Some(None)`: cleared).
 struct DockerOptions {
     host: Option<Option<String>>,
+    /// Replaces the whole list.
+    additional_names: Option<Vec<String>>,
     immutable_tags: Option<bool>,
     latest_mutable: Option<bool>,
     mutable_tags: Option<Vec<String>>,
@@ -1185,11 +1264,12 @@ async fn docker_options(
     let mut config = existing.clone();
     let Some(images) = images else {
         if options.host.is_some()
+            || options.additional_names.is_some()
             || options.tags()
             || (options.writable_member.is_some() && writable.is_none())
         {
             return Err(bad_request(
-                "host, immutable_tags, latest_mutable and mutable_tags are only valid for docker repositories, writable_member for docker and package groups",
+                "host, additional_names, immutable_tags, latest_mutable and mutable_tags are only valid for docker repositories, writable_member for docker and package groups",
             ));
         }
         return writable_member_option(state, writable, kind, id, options.writable_member, config)
@@ -1198,11 +1278,13 @@ async fn docker_options(
     // Path-based routing names an image `<repository>/<image>`: the
     // repository's name must be a valid one (a single component, as a
     // repository name has no `/`).
-    let valid_name = state
-        .formats
-        .get(images)
-        .is_some_and(|format| format.validate_id(name).is_ok());
-    if !valid_name {
+    let format = state.formats.get(images);
+    let valid_name = |name: &str| {
+        format
+            .as_deref()
+            .is_some_and(|format| format.validate_id(name).is_ok())
+    };
+    if !valid_name(name) {
         return Err(bad_request(format!(
             "invalid docker repository name {name:?}: image names start with it, so use \
              lowercase letters and digits, separated by '.', '_', '__' or '-'"
@@ -1222,6 +1304,22 @@ async fn docker_options(
             config.remove(DOCKER_HOST_KEY);
         }
         None => {}
+    }
+    if let Some(given) = &options.additional_names {
+        let names = normalize_additional_names(given, valid_name).map_err(bad_request)?;
+        config.insert(ADDITIONAL_NAMES_KEY.into(), json!(names));
+    }
+    // The repository's own name is no additional one, also when it was
+    // renamed to one of them.
+    let none_left = match config.get_mut(ADDITIONAL_NAMES_KEY) {
+        Some(serde_json::Value::Array(names)) => {
+            names.retain(|additional| additional != name);
+            names.is_empty()
+        }
+        _ => false,
+    };
+    if none_left {
+        config.remove(ADDITIONAL_NAMES_KEY);
     }
     if let Some(immutable) = options.immutable_tags {
         config.insert(IMMUTABLE_TAGS_KEY.into(), json!(immutable));
@@ -1509,6 +1607,7 @@ pub async fn update(
         &final_name,
         DockerOptions {
             host: body.host.clone(),
+            additional_names: body.additional_names.clone(),
             immutable_tags: body.immutable_tags,
             latest_mutable: body.latest_mutable,
             mutable_tags: body.mutable_tags.clone(),
@@ -1712,6 +1811,9 @@ pub async fn update(
         Ok(tx) => tx,
         Err(e) => return db_error(e),
     };
+    if let Err(e) = repository_dao::lock_repository_names(&mut *tx).await {
+        return db_error(e);
+    }
     let updated = match repository_dao::update_repository(&mut *tx, existing.id, upd).await {
         Ok(Some(r)) => r,
         Ok(None) => return (StatusCode::NOT_FOUND, "repository not found").into_response(),
@@ -1727,6 +1829,9 @@ pub async fn update(
         }
         Err(e) => return db_error(e),
     };
+    if let Err(resp) = names_taken(&mut tx, &updated).await {
+        return resp;
+    }
 
     // #65: what the proxy learned from its previous upstream (not-found
     // markers, listings, the package-delay clock) must not decide for the new

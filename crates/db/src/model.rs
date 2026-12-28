@@ -212,6 +212,9 @@ pub const NUGET_FORMAT: &str = "nuget";
 /// `repository.config` key of [`Repository::docker_host`].
 pub const DOCKER_HOST_KEY: &str = "host";
 
+/// `repository.config` key of [`Repository::additional_names`].
+pub const ADDITIONAL_NAMES_KEY: &str = "additional_names";
+
 /// `repository.config` key of [`Repository::immutable_tags`].
 pub const IMMUTABLE_TAGS_KEY: &str = "immutable_tags";
 
@@ -235,6 +238,24 @@ impl Repository {
             .get(DOCKER_HOST_KEY)
             .and_then(|v| v.as_str())
             .filter(|h| !h.is_empty())
+    }
+
+    /// Docker option (`config.additional_names`): the names the repository's
+    /// images are reachable under by path, next to its own
+    /// (`<server>/<additional name>/<image>`). No other repository has one of
+    /// them as its name or among its own additional names.
+    pub fn additional_names(&self) -> Vec<String> {
+        self.config
+            .get(ADDITIONAL_NAMES_KEY)
+            .and_then(|v| v.as_array())
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(|n| n.as_str())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Hosted docker option (`config.immutable_tags`, default off): a pushed

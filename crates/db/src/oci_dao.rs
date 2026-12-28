@@ -46,6 +46,35 @@ pub async fn find_repository_by_host(
     .await
 }
 
+/// The repository of the images format `format` that has `name` among its
+/// additional names (`config.additional_names`). A repository's own name is
+/// not looked at: ask [`crate::repository_dao::find_repository_by_name`]
+/// first.
+pub async fn find_repository_by_additional_name(
+    pool: &PgPool,
+    name: &str,
+    format: &str,
+) -> sqlx::Result<Option<Repository>> {
+    sqlx::query_as!(
+        Repository,
+        r#"
+        SELECT
+            id, name, format, kind, anonymous_read, online, config,
+            remote_url, package_delay_seconds, upstream_username, upstream_password_enc,
+            metadata_ttl_seconds, not_found_ttl_seconds,
+            allow_redeploy, created_at, updated_at
+        FROM repository
+        WHERE format = $2 AND config->'additional_names' ? $1
+        ORDER BY id
+        LIMIT 1
+        "#,
+        name,
+        format,
+    )
+    .fetch_optional(pool)
+    .await
+}
+
 /// Whether `repository_id` holds any image (a manifest). Pass the
 /// transaction that holds the repository row lock so the answer stays true
 /// until commit.

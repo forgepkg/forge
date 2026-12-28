@@ -3017,6 +3017,143 @@ async fn groups_resolve_by_priority_and_push_to_the_writable_member() {
     assert_eq!(resp.status(), 400);
 }
 
+/// A group's additional names address the group by path as its own name does:
+/// pulls, pushes (to its writable member), tags, mounts and tokens name the
+/// image as the client wrote it, and access is the group's.
+#[tokio::test]
+async fn a_group_is_served_under_its_additional_names() {
+    let srv = common::start().await;
+    let hosted = repo_name("dock");
+    let group = repo_name("group");
+    let short = repo_name("registry");
+    let hosted_short = repo_name("images");
+    create_repo(
+        &srv,
+        json!({
+            "name": hosted, "kind": "hosted", "format": "docker",
+            "additional_names": [hosted_short],
+        }),
+    )
+    .await;
+    let created = create_repo(
+        &srv,
+        json!({
+            "name": group, "kind": "group", "format": "docker",
+            "writable_member": hosted, "additional_names": [short],
+        }),
+    )
+    .await;
+    assert_eq!(created["additional_names"], json!([short]));
+    let resp = admin_post(
+        &srv,
+        &format!("/admin/repositories/{group}/members"),
+        json!({"member": hosted, "priority": 10}),
+    )
+    .await;
+    assert_eq!(resp.status(), 201);
+
+    // A push under the additional name lands in the writable member; the
+    // upload's `Location` keeps the name the client uses.
+    let oci = admin_oci(&srv).await;
+    let via = format!("{short}/team/app");
+    let own = format!("{group}/team/app");
+    let pushed = oci.push_image(&via, "1", "amd64", b"via registry").await;
+    oci.push_blob_chunked(&via, &[b"one", b"two"]).await;
+    let resp = oci
+        .request(
+            Method::POST,
+            &format!("/v2/{via}/blobs/uploads/"),
+            "pull,push",
+            &via,
+        )
+        .await
+        .send()
+        .await
+        .unwrap();
+    let location = resp.headers()[LOCATION].to_str().unwrap();
+    assert!(
+        location.starts_with(&format!("/v2/{via}/blobs/uploads/")),
+        "{location}"
+    );
+    for name in [&via, &own, &format!("{hosted}/team/app")] {
+        let resp = oci.get(name, "manifests/1").await;
+        assert_eq!(resp.status(), 200, "{name}");
+        assert_eq!(resp.headers()["docker-content-digest"], pushed.as_str());
+        let tags: Value = oci.get(name, "tags/list").await.json().await.unwrap();
+        assert_eq!(tags, json!({"name": name, "tags": ["1"]}));
+    }
+
+    // A blob mounts from a hosted image under its additional name (a group
+    // is no source of mounts, whatever its name).
+    let source = format!("{hosted_short}/team/app");
+    let layer = sha(b"via registry");
+    let target = format!("{hosted}/other");
+    let token = oci
+        .token(&[
+            format!("repository:{target}:pull,push"),
+            format!("repository:{source}:pull"),
+        ])
+        .await;
+    let resp = srv
+        .client()
+        .post(format!("{}/v2/{target}/blobs/uploads/", srv.base_url))
+        .query(&[("mount", layer.as_str()), ("from", source.as_str())])
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+
+    // Without a token, the challenge asks for the name as written; a token
+    // for the one name is none for the other.
+    let get = |name: &str, bearer: Option<String>| {
+        let mut req = srv
+            .client()
+            .get(format!("{}/v2/{name}/manifests/1", srv.base_url));
+        if let Some(bearer) = bearer {
+            req = req.header(AUTHORIZATION, bearer);
+        }
+        async move { req.send().await.unwrap() }
+    };
+    let resp = get(&via, None).await;
+    assert_eq!(resp.status(), 401);
+    let challenge = resp.headers()[WWW_AUTHENTICATE].to_str().unwrap();
+    assert!(
+        challenge.contains(&format!("scope=\"repository:{via}:pull\"")),
+        "{challenge}"
+    );
+    let resp = get(&own, Some(oci.bearer(&via, "pull").await)).await;
+    assert_eq!(resp.status(), 401);
+
+    // Access is the group's: a grant on it opens both names, none neither.
+    let (user, secret, user_id) = user_with_token(&srv).await;
+    let dev = Oci::new(&srv, Some((user, secret)));
+    for name in [&via, &own] {
+        assert_eq!(dev.get(name, "manifests/1").await.status(), 403, "{name}");
+    }
+    grant(&srv, user_id, &group, "read").await;
+    grant(&srv, user_id, &hosted, "read").await;
+    let dev = Oci::new(&srv, dev.creds);
+    for name in [&via, &own] {
+        assert_eq!(dev.get(name, "manifests/1").await.status(), 200, "{name}");
+    }
+
+    // Off the list, the name is unknown again: refused like any other name
+    // that is no repository's.
+    let resp = admin_put(
+        &srv,
+        &format!("/admin/repositories/{group}"),
+        json!({"additional_names": []}),
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    let unknown = format!("{}/team/app", repo_name("none"));
+    for name in [&via, &unknown] {
+        assert_eq!(oci.get(name, "manifests/1").await.status(), 403, "{name}");
+    }
+    assert_eq!(oci.get(&own, "manifests/1").await.status(), 200);
+}
+
 /// A member scoped to image names (#743) serves a group those images alone:
 /// for any other image the group passes it over, also for its tags, and the
 /// next member serves it.
@@ -4971,6 +5108,124 @@ async fn groups_show_a_caller_only_the_images_it_may_read() {
 }
 
 // ── Admin API ───────────────────────────────────────────────────────────────
+
+/// A name is one repository's: its own or an additional one, of any format.
+#[tokio::test]
+async fn an_additional_name_belongs_to_one_repository() {
+    let srv = common::start().await;
+    let a = repo_name("dock");
+    let b = repo_name("dock");
+    let nuget = repo_name("nuget");
+    let short = repo_name("registry");
+    let docker = |name: &str, additional: Value| {
+        json!({
+            "name": name, "kind": "hosted", "format": "docker", "additional_names": additional,
+        })
+    };
+    let put = |name: &str, body: Value| {
+        let path = format!("/admin/repositories/{name}");
+        let srv = &srv;
+        async move {
+            let resp = admin_put(srv, &path, body).await;
+            let status = resp.status().as_u16();
+            (status, resp.text().await.unwrap())
+        }
+    };
+    create_repo(&srv, json!({"name": nuget, "kind": "hosted"})).await;
+    // Repeated names and the repository's own are left out.
+    let created = create_repo(&srv, docker(&a, json!([short, short, a]))).await;
+    assert_eq!(created["additional_names"], json!([short]));
+
+    // Taken: another repository's additional name, or its own name, also one
+    // of another format.
+    for name in [&short, &a, &nuget] {
+        let resp = admin_post(&srv, "/admin/repositories", docker(&b, json!([name]))).await;
+        assert_eq!(resp.status(), 409, "{name}");
+    }
+    // Nor may a repository be created or renamed to an additional name.
+    for body in [
+        json!({"name": short, "kind": "hosted"}),
+        docker(&short, json!([])),
+    ] {
+        let resp = admin_post(&srv, "/admin/repositories", body).await;
+        assert_eq!(resp.status(), 409);
+        let message = resp.text().await.unwrap();
+        assert!(
+            message.contains(&short) && message.contains(&a),
+            "{message}"
+        );
+    }
+    let (status, message) = put(&nuget, json!({"name": short})).await;
+    assert_eq!(status, 409, "{message}");
+    let created = create_repo(&srv, docker(&b, json!([]))).await;
+    assert_eq!(created["additional_names"], json!([]));
+    let (status, message) = put(&b, json!({"additional_names": [short]})).await;
+    assert_eq!(status, 409, "{message}");
+
+    // Refused: names no image name can start with, too many of them, and
+    // other formats.
+    let many: Vec<String> = (0..21).map(|i| format!("n{i}")).collect();
+    for names in [
+        json!(["Registry"]),
+        json!(["a/b"]),
+        json!([""]),
+        json!(["-a"]),
+        json!(["new"]),
+        json!(many),
+    ] {
+        let (status, message) = put(&b, json!({"additional_names": names})).await;
+        assert_eq!(status, 400, "{names}: {message}");
+        assert!(message.contains("additional_names"), "{names}: {message}");
+    }
+    let (status, message) = put(&nuget, json!({"additional_names": ["x"]})).await;
+    assert_eq!(status, 400, "{message}");
+
+    // An update that leaves the list out keeps it.
+    let (status, body) = put(&a, json!({"anonymous_read": true})).await;
+    assert_eq!(status, 200, "{body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["additional_names"], json!([short]));
+    // A rename to an additional name takes it off the list, and the old name
+    // can stay as an additional one.
+    let (status, body) = put(&a, json!({"name": short, "additional_names": [short, a]})).await;
+    assert_eq!(status, 200, "{body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["name"], json!(short));
+    assert_eq!(body["additional_names"], json!([a]));
+    let (status, body) = put(&short, json!({"name": a})).await;
+    assert_eq!(status, 200, "{body}");
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["additional_names"], json!([]));
+    // The name given up is free.
+    let (status, body) = put(&b, json!({"additional_names": [short]})).await;
+    assert_eq!(status, 200, "{body}");
+}
+
+/// Repositories created at the same time never share a name.
+#[tokio::test]
+async fn concurrent_creates_share_no_additional_name() {
+    let srv = common::start().await;
+    let short = repo_name("registry");
+    // All but one have the name as an additional one, the last as its own.
+    let mut bodies: Vec<Value> = (0..5)
+        .map(|_| {
+            json!({
+                "name": repo_name("dock"), "kind": "hosted", "format": "docker",
+                "additional_names": [short],
+            })
+        })
+        .collect();
+    bodies.push(json!({"name": short, "kind": "hosted", "format": "docker"}));
+    let created = futures_util::future::join_all(
+        bodies
+            .into_iter()
+            .map(|body| admin_post(&srv, "/admin/repositories", body)),
+    )
+    .await;
+    let mut statuses: Vec<u16> = created.iter().map(|r| r.status().as_u16()).collect();
+    statuses.sort_unstable();
+    assert_eq!(statuses, [201, 409, 409, 409, 409, 409]);
+}
 
 #[tokio::test]
 async fn admin_validates_docker_repositories() {

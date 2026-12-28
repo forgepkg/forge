@@ -44,8 +44,9 @@ import { intervalFromSeconds, UNIT_SECONDS, type IntervalUnit } from '~/lib/dura
  *  - **group**  → `prefer_hosted`, `reserved_prefixes`, and the optional
  *                 `writable_member` (not raw); members are managed on a
  *                 separate screen (`GroupMembers`)
- *  - **docker** (any kind) → the optional `host` the repository also answers
- *                 on at the root
+ *  - **docker** (any kind) → the optional `additional_names` its images are
+ *                 also reachable under by path, and the optional `host` it
+ *                 also answers on at the root
  *  - **raw** → instead of the package options: whether files display in
  *                 the browser (any kind), and the maximum age of a proxy's
  *                 cached files; a raw group has no dependency-confusion
@@ -128,6 +129,18 @@ export function validateDockerHost(raw: string): string | null {
   return null
 }
 
+/**
+ * Validate a docker repository's additional names, each like its name.
+ * Returns the inline error of the first one that is none, or `null`.
+ */
+export function validateAdditionalNames(raw: string): string | null {
+  for (const name of parsePrefixes(raw)) {
+    const error = validateRepoName(name, DOCKER_FORMAT.id)
+    if (error) return `${name}: ${error}`
+  }
+  return null
+}
+
 /** `scheme://host[:port]` of a URL, or `null` when it does not parse. */
 function originOf(url: string | null | undefined): string | null {
   if (!url) return null
@@ -148,7 +161,8 @@ export const NUGET_FORMAT: FormatView = {
 
 /**
  * The Docker / OCI registry format, built in like NuGet. Its repositories
- * carry their own options (`host`, immutable tags, a group's writable member).
+ * carry their own options (`additional_names`, `host`, immutable tags, a
+ * group's writable member).
  */
 export const DOCKER_FORMAT: FormatView = {
   id: 'docker',
@@ -227,6 +241,8 @@ export interface RepoFormValues {
   clear_credentials: boolean
   metadata_ttl_seconds: string
   not_found_ttl_seconds: string
+  /** Docker: comma-separated names its images are also reachable under. */
+  additional_names: string
   /** Docker: host the repository also answers on; blank = none. */
   host: string
   /** Hosted docker: pushed tags may not be moved. */
@@ -374,6 +390,7 @@ function seed(existing?: RepoView): RepoFormValues {
       existing?.not_found_ttl_seconds != null
         ? String(existing.not_found_ttl_seconds)
         : '',
+    additional_names: (existing?.additional_names ?? []).join(', '),
     host: existing?.host ?? '',
     immutable_tags: existing?.immutable_tags ?? false,
     latest_mutable: existing?.latest_mutable ?? false,
@@ -438,7 +455,7 @@ function kindHelp(kind: RepoKind, things: string): string {
 
 /**
  * The form, as panels: General (name, format, kind, the switches every
- * repository has), then the options of its format and kind (Registry host,
+ * repository has), then the options of its format and kind (Registry addresses,
  * Hosted options, Proxy upstream, Group options), then the buttons. Its fields
  * stay within the design system's form width.
  */
@@ -512,6 +529,8 @@ export function RepositoryForm({
       })
     }
     if (values.format === DOCKER_FORMAT.id) {
+      const namesError = validateAdditionalNames(values.additional_names)
+      if (namesError) next.additional_names = namesError
       const hostError = validateDockerHost(values.host)
       if (hostError) next.host = hostError
     }
@@ -789,8 +808,26 @@ export function RepositoryForm({
       </Panel>
 
       {isDocker && (
-        <Panel title="Registry host">
+        <Panel title="Registry addresses">
           <div className="fg-form">
+            <TextField
+              label="Additional names"
+              type="text"
+              mono
+              autoComplete="off"
+              value={values.additional_names}
+              onChange={(e) => set('additional_names', e.target.value)}
+              placeholder="registry"
+              error={announced(errors.additional_names)}
+              description={
+                <>
+                  Optional. Names that work in the place of{' '}
+                  <Code>{values.name.trim() || '<name>'}</Code>, for pulls and pushes (
+                  <Code>&lt;server&gt;/&lt;additional name&gt;/&lt;image&gt;</Code>). No
+                  other repository may have one of them. Comma separated.
+                </>
+              }
+            />
             <TextField
               label="Host"
               type="text"
@@ -1424,6 +1461,8 @@ export function repositoryFacts(repo: RepoView): string[] {
       facts.push(`writable member ${repo.writable_member}`)
     }
   }
+  const names = repo.additional_names ?? []
+  if (docker && names.length > 0) facts.push(`also named ${names.join(', ')}`)
   if (docker && repo.host) facts.push(`also at ${repo.host}`)
   return facts
 }
@@ -1459,8 +1498,10 @@ export function toCreateBody(values: RepoFormValues): CreateRepo {
       .filter(([, value]) => value !== ''),
   )
   if (Object.keys(options).length > 0) body.options = options
-  if (docker && values.host.trim() !== '') {
-    body.host = values.host.trim()
+  if (docker) {
+    const names = parsePrefixes(values.additional_names)
+    if (names.length > 0) body.additional_names = names
+    if (values.host.trim() !== '') body.host = values.host.trim()
   }
   if (raw && values.inline_content) body.content_disposition = 'inline'
   if (values.kind === 'hosted') {
@@ -1517,7 +1558,10 @@ function mutableTagsOf(values: RepoFormValues): string[] {
   return values.mutable_tags.split(/(?:\s|,(?![^{}]*\}))+/).filter((p) => p !== '')
 }
 
-/** Split the reserved-prefixes field on commas, whitespace and newlines. */
+/**
+ * Split a list field (reserved prefixes, additional names) on commas,
+ * whitespace and newlines.
+ */
 export function parsePrefixes(raw: string): string[] {
   return raw
     .split(/[\s,]+/)
@@ -1537,7 +1581,8 @@ export function parsePrefixes(raw: string): string[] {
  *    only when a new one was typed (it is write-only, so blank = keep);
  *  - "Remove stored credentials" sends both as `null`;
  *  - a docker `host`, a docker or package group's `writable_member` is sent
- *    when changed, `null` when emptied (removes it);
+ *    when changed, `null` when emptied (removes it); docker
+ *    `additional_names` as the whole list, `[]` when emptied;
  *  - the upload limit is sent when changed, `null` when emptied (back to the
  *    format's default).
  *
@@ -1585,6 +1630,10 @@ export function toUpdateBody(
     }
   }
   if (docker) {
+    const names = parsePrefixes(values.additional_names)
+    if (names.join(',') !== parsePrefixes(before.additional_names).join(',')) {
+      body.additional_names = names
+    }
     const host = values.host.trim()
     if (host !== before.host.trim()) body.host = host === '' ? null : host
   }
