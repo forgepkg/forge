@@ -304,14 +304,17 @@ pub struct S3Config {
     /// Use path-style addressing (required for versitygw/MinIO).
     #[serde(default = "default_true")]
     pub force_path_style: bool,
-    /// Switch to multipart upload above this many bytes.
+    /// Switch to multipart upload at this many bytes; smaller bodies go up in
+    /// one `PutObject`. S3 takes at most 5 GiB that way, so a higher value
+    /// means 5 GiB. Default 1 GiB.
     #[serde(default = "default_multipart_threshold")]
     pub multipart_threshold: u64,
     /// Conditional-write dedup PUTs (`If-None-Match: *`): `auto` | `on` | `off`.
     /// `auto` (default) tries the conditional PUT and permanently falls back to
     /// HEAD-then-PUT if the backend rejects it with `NotImplemented`; `on`
     /// forces conditional (AWS S3, MinIO and versitygw support it); `off` keeps
-    /// HEAD-then-PUT. Pure optimization — behavior is identical either way.
+    /// HEAD-then-PUT. Bodies of 8 MiB and more always take HEAD-then-PUT. Pure
+    /// optimization — behavior is identical either way.
     #[serde(default)]
     pub conditional_writes: ConditionalWritesMode,
 }
@@ -2192,7 +2195,7 @@ fn default_true() -> bool {
     true
 }
 fn default_multipart_threshold() -> u64 {
-    8 * 1024 * 1024
+    1024 * 1024 * 1024
 }
 fn default_l1_capacity() -> u64 {
     10_000

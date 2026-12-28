@@ -28,7 +28,8 @@ use std::time::Duration;
 
 use aws_sdk_s3::config::http::HttpResponse;
 use aws_sdk_s3::config::{
-    BehaviorVersion, IdentityCache, Region, RequestChecksumCalculation, ResponseChecksumValidation,
+    timeout::TimeoutConfig, BehaviorVersion, IdentityCache, Region, RequestChecksumCalculation,
+    ResponseChecksumValidation, StalledStreamProtectionConfig,
 };
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::operation::create_bucket::CreateBucketError;
@@ -79,6 +80,7 @@ impl S3Error {
 /// A backend may answer the `412` before it reads the body and close the
 /// connection (versitygw does), which can break the connection while the body
 /// is still being sent. Such a put is settled by HEAD-then-PUT, in every mode.
+/// Bodies of 8 MiB and more always take HEAD-then-PUT.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConditionalWrites {
     /// Try the conditional PUT; on a `NotImplemented`/501-style rejection,
@@ -123,7 +125,8 @@ pub struct S3Config {
     pub credentials: S3Credentials,
     /// Path-style addressing (true for versitygw/MinIO, false for real AWS S3).
     pub force_path_style: bool,
-    /// Bodies at or above this many bytes are uploaded via multipart.
+    /// Bodies at or above this many bytes are uploaded via multipart, and so
+    /// is every body of 5 GiB and more, the most S3 takes in one PUT.
     pub multipart_threshold: u64,
     /// `If-None-Match: *` dedup PUTs: auto-detect / force on / force off.
     pub conditional_writes: ConditionalWrites,
@@ -134,6 +137,59 @@ const S3_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1
 /// Maximum wait for response data from S3 (first byte / between reads).
 const S3_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// How long S3 may take over a request that stores data.
+///
+/// The SDK's read timeout runs from the start of a request, so it covers
+/// sending the body too, and a `CompleteMultipartUpload` is answered only once
+/// the object is assembled, which means copying every part on some backends
+/// (versitygw's posix one). Both take as long as the data is large: one fixed
+/// timeout cuts off large uploads to slow storage, and the SDK then sends all
+/// of it again.
+#[derive(Debug, Clone, Copy)]
+struct TransferLimits {
+    /// The wait for an answer, on top of the time the data may take.
+    answer: Duration,
+    /// The slowest storage an upload is waited for, in bytes per second.
+    min_rate: u64,
+    /// How long the backend may stop reading a body before the attempt is
+    /// given up. The SDK's own default is 5 s, which a busy network
+    /// file system exceeds.
+    stall: Duration,
+}
+
+impl Default for TransferLimits {
+    fn default() -> Self {
+        Self {
+            answer: S3_READ_TIMEOUT,
+            min_rate: 256 * 1024,
+            stall: Duration::from_secs(60),
+        }
+    }
+}
+
+impl TransferLimits {
+    /// How long one request that stores `size` bytes may take.
+    fn timeout(&self, size: u64) -> Duration {
+        self.answer + Duration::from_secs(size / self.min_rate)
+    }
+
+    /// The client configuration of one request that stores `size` bytes.
+    fn config(&self, size: u64) -> aws_sdk_s3::config::Builder {
+        aws_sdk_s3::Config::builder()
+            .timeout_config(
+                TimeoutConfig::builder()
+                    .connect_timeout(S3_CONNECT_TIMEOUT)
+                    .read_timeout(self.timeout(size))
+                    .build(),
+            )
+            .stalled_stream_protection(
+                StalledStreamProtectionConfig::enabled()
+                    .grace_period(self.stall)
+                    .build(),
+            )
+    }
+}
+
 /// A content-addressed object store over an S3-compatible backend.
 #[derive(Debug, Clone)]
 pub struct BlobStore {
@@ -142,6 +198,7 @@ pub struct BlobStore {
     /// The configured region, which a created bucket is placed in.
     region: String,
     multipart_threshold: u64,
+    limits: TransferLimits,
     conditional_writes: ConditionalWrites,
     /// Sticky latch for [`ConditionalWrites::Auto`]: set once the backend
     /// rejects `If-None-Match` with `NotImplemented`, after which every
@@ -157,10 +214,18 @@ pub struct BlobStore {
 /// S3's minimum part size for all but the final part of a multipart upload.
 const MULTIPART_PART_SIZE: u64 = 8 * 1024 * 1024; // 8 MiB
 
-/// How long the object of a completed multipart upload is waited for
-/// ([`BlobStore::await_completed`]): as long as an answer from S3.
-const COMPLETED_OBJECT_WAIT: Duration = S3_READ_TIMEOUT;
-/// The first pause between looks for it, doubled up to the longest.
+/// The largest object S3 takes in one `PutObject`.
+const MAX_SINGLE_PUT: u64 = 5 * 1024 * 1024 * 1024; // 5 GiB
+
+/// Bodies at or above this many bytes are looked for with a HEAD before they
+/// are sent. A conditional PUT saves smaller ones that round trip, but a
+/// backend that answers its `412` and hangs up while the body is still on its
+/// way makes the SDK send a good part of a large body, several times over,
+/// for an object that is already there.
+const HEAD_FIRST_SIZE: u64 = 8 * 1024 * 1024; // 8 MiB
+
+/// The first pause between looks for the object of a completed multipart
+/// upload ([`BlobStore::await_completed`]), doubled up to the longest.
 const COMPLETED_POLL_FIRST: Duration = Duration::from_millis(50);
 const COMPLETED_POLL_MAX: Duration = Duration::from_secs(1);
 
@@ -187,8 +252,10 @@ impl BlobStore {
             // Bound a stalled object store: connect, and the wait for response
             // data. No total-operation deadline — multi-hundred-MiB package
             // transfers must be allowed to take as long as they keep moving.
+            // Requests that store data have limits of their own
+            // ([`TransferLimits`]).
             .timeout_config(
-                aws_sdk_s3::config::timeout::TimeoutConfig::builder()
+                TimeoutConfig::builder()
                     .connect_timeout(S3_CONNECT_TIMEOUT)
                     .read_timeout(S3_READ_TIMEOUT)
                     .build(),
@@ -199,7 +266,8 @@ impl BlobStore {
             client: Client::from_conf(s3_config),
             bucket: cfg.bucket,
             region: cfg.region,
-            multipart_threshold: cfg.multipart_threshold,
+            multipart_threshold: cfg.multipart_threshold.min(MAX_SINGLE_PUT),
+            limits: TransferLimits::default(),
             conditional_writes: cfg.conditional_writes,
             conditional_unsupported: Arc::new(AtomicBool::new(false)),
             cache: None,
@@ -407,9 +475,10 @@ impl BlobStore {
     /// present (dedup hit). Bodies at/above the multipart threshold use a
     /// multipart upload.
     ///
-    /// Single-part bodies may use a conditional PUT (`If-None-Match: *`)
-    /// instead of HEAD-then-PUT, per [`ConditionalWrites`]; the two paths are
-    /// observably identical, the conditional one just saves a round trip.
+    /// Bodies under 8 MiB (`HEAD_FIRST_SIZE`) may use a conditional PUT
+    /// (`If-None-Match: *`) instead of HEAD-then-PUT, per
+    /// [`ConditionalWrites`]; the two paths are observably identical, the
+    /// conditional one just saves a round trip.
     ///
     /// The upload is boxed: the SDK's request futures are large, and a caller
     /// would otherwise hold one inline, and so would every future awaiting
@@ -434,17 +503,23 @@ impl BlobStore {
         // far patchier across S3-compatible backends and a rejection would
         // only surface at `complete` time — after every part was already
         // uploaded. The dedup round-trip win matters for the high-volume
-        // small-blob case, so large bodies stay on the simple path.
-        if size >= self.multipart_threshold {
+        // small-blob case, so large bodies stay on the simple path, the ones
+        // sent in a single PUT too (`HEAD_FIRST_SIZE`).
+        let multipart = size >= self.multipart_threshold;
+        if multipart || size >= HEAD_FIRST_SIZE {
             if self.head_object(key).await? {
                 return Ok(false);
             }
-            self.put_multipart(key, path, size).await?;
+            if multipart {
+                self.put_multipart(key, path, size).await?;
+            } else {
+                self.put_single(key, path, size).await?;
+            }
             return Ok(true);
         }
 
         if self.conditional_put_enabled() {
-            match self.put_conditional(key, path).await? {
+            match self.put_conditional(key, path, size).await? {
                 ConditionalPut::Uploaded => return Ok(true),
                 ConditionalPut::AlreadyPresent => return Ok(false),
                 ConditionalPut::Unsupported(err) => {
@@ -487,7 +562,7 @@ impl BlobStore {
         if self.head_object(key).await? {
             return Ok(false);
         }
-        self.put_single(key, path).await?;
+        self.put_single(key, path, size).await?;
         Ok(true)
     }
 
@@ -509,14 +584,20 @@ impl BlobStore {
         &'a self,
         key: &'a str,
         path: &'a Path,
+        size: u64,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<ConditionalPut, S3Error>> + Send + 'a>,
     > {
-        Box::pin(self.send_conditional(key, path))
+        Box::pin(self.send_conditional(key, path, size))
     }
 
     /// [`Self::put_conditional`], unboxed.
-    async fn send_conditional(&self, key: &str, path: &Path) -> Result<ConditionalPut, S3Error> {
+    async fn send_conditional(
+        &self,
+        key: &str,
+        path: &Path,
+        size: u64,
+    ) -> Result<ConditionalPut, S3Error> {
         let body = body_from_path(path).await?;
         let call = S3Call::start(S3Op::PutConditional, &self.bucket);
         let result = self
@@ -526,6 +607,8 @@ impl BlobStore {
             .key(key)
             .if_none_match("*")
             .body(body)
+            .customize()
+            .config_override(self.limits.config(size))
             .send()
             .instrument(call.span())
             .await;
@@ -555,8 +638,9 @@ impl BlobStore {
         }
     }
 
-    /// Single-shot unconditional PUT of `path` to `key`.
-    async fn put_single(&self, key: &str, path: &Path) -> Result<(), S3Error> {
+    /// Single-shot unconditional PUT of `path` (already known to be `size`
+    /// bytes) to `key`.
+    async fn put_single(&self, key: &str, path: &Path, size: u64) -> Result<(), S3Error> {
         let body = body_from_path(path).await?;
         self.call(
             S3Op::Put,
@@ -565,6 +649,8 @@ impl BlobStore {
                 .bucket(&self.bucket)
                 .key(key)
                 .body(body)
+                .customize()
+                .config_override(self.limits.config(size))
                 .send(),
         )
         .await?;
@@ -627,6 +713,8 @@ impl BlobStore {
                             .upload_id(&upload_id)
                             .part_number(part_number)
                             .body(body)
+                            .customize()
+                            .config_override(self.limits.config(len))
                             .send(),
                     )
                     .await?;
@@ -653,10 +741,12 @@ impl BlobStore {
                     .key(key)
                     .upload_id(&upload_id)
                     .multipart_upload(completed)
+                    .customize()
+                    .config_override(self.limits.config(size))
                     .send(),
             )
             .await?;
-            self.await_completed(key).await
+            self.await_completed(key, size).await
         }
         .await;
 
@@ -677,8 +767,8 @@ impl BlobStore {
         }
     }
 
-    /// Wait until the object of the multipart upload just completed is at
-    /// `key`.
+    /// Wait until the object of the multipart upload just completed, `size`
+    /// bytes, is at `key`.
     ///
     /// versitygw answers a `CompleteMultipartUpload` with success at once
     /// while an earlier call for the same upload still assembles the object,
@@ -686,9 +776,10 @@ impl BlobStore {
     /// was lost; the object appears when the first call links it. Callers
     /// read what they stored right after (a docker proxy streams the layer
     /// it fetched back to its client), so the upload is done only once the
-    /// object is there.
-    async fn await_completed(&self, key: &str) -> Result<(), S3Error> {
-        let deadline = tokio::time::Instant::now() + COMPLETED_OBJECT_WAIT;
+    /// object is there, waited for as long as the answer to a complete.
+    async fn await_completed(&self, key: &str, size: u64) -> Result<(), S3Error> {
+        let wait = self.limits.timeout(size);
+        let deadline = tokio::time::Instant::now() + wait;
         let mut pause = COMPLETED_POLL_FIRST;
         loop {
             if self.head_object(key).await? {
@@ -699,7 +790,7 @@ impl BlobStore {
                 return Err(S3Error::S3(format!(
                     "multipart upload of {key} completed, but its object did not appear \
                      within {}s",
-                    COMPLETED_OBJECT_WAIT.as_secs()
+                    wait.as_secs()
                 )));
             }
             tracing::debug!(key, "completed multipart upload not readable yet; waiting");
@@ -1168,13 +1259,8 @@ mod tests {
     /// used) — enough to exercise the conditional-writes decision logic.
     fn store(mode: ConditionalWrites) -> BlobStore {
         BlobStore::new(S3Config {
-            endpoint: "http://127.0.0.1:1".into(),
-            region: "us-east-1".into(),
-            bucket: "test".into(),
-            credentials: S3Credentials::from_keys("ak", "sk"),
-            force_path_style: true,
-            multipart_threshold: 8 * 1024 * 1024,
             conditional_writes: mode,
+            ..config("http://127.0.0.1:1")
         })
     }
 
@@ -1298,6 +1384,220 @@ mod tests {
             classify_conditional_put_error("ServiceError { code: \"AccessDenied\", status: 403 }"),
             CondPutError::Other
         );
+    }
+
+    #[test]
+    fn a_transfer_may_take_longer_the_larger_it_is() {
+        let limits = TransferLimits::default();
+        assert_eq!(limits.timeout(0), S3_READ_TIMEOUT);
+        assert_eq!(
+            limits.timeout(100 * 1024 * 1024),
+            S3_READ_TIMEOUT + Duration::from_secs(400)
+        );
+    }
+
+    #[test]
+    fn a_threshold_above_what_one_put_may_store_is_capped() {
+        let store = BlobStore::new(S3Config {
+            multipart_threshold: u64::MAX,
+            ..config("http://127.0.0.1:1")
+        });
+        assert_eq!(store.multipart_threshold, MAX_SINGLE_PUT);
+    }
+
+    fn config(endpoint: &str) -> S3Config {
+        S3Config {
+            endpoint: endpoint.into(),
+            region: "us-east-1".into(),
+            bucket: "test".into(),
+            credentials: S3Credentials::from_keys("ak", "sk"),
+            force_path_style: true,
+            multipart_threshold: 1024 * 1024 * 1024,
+            conditional_writes: ConditionalWrites::Auto,
+        }
+    }
+
+    /// An S3 endpoint on slow storage: it stops reading a body after its
+    /// first bytes for `stall`, and answers a request that stores an object
+    /// `answer` after it has read all of it.
+    #[derive(Default)]
+    struct SlowS3 {
+        stall: Duration,
+        answer: Duration,
+        stored: AtomicBool,
+        /// The requests seen, by operation.
+        seen: std::sync::Mutex<Vec<&'static str>>,
+    }
+
+    impl SlowS3 {
+        async fn start(self) -> (Arc<Self>, String) {
+            let fake = Arc::new(self);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let served = fake.clone();
+            tokio::spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    let fake = served.clone();
+                    // A client that gave up breaks the connection.
+                    tokio::spawn(async move { fake.serve(socket).await.ok() });
+                }
+            });
+            (fake, endpoint)
+        }
+
+        /// Read one request, answer it and close the connection.
+        async fn serve(&self, socket: tokio::net::TcpStream) -> std::io::Result<()> {
+            use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+            let mut socket = tokio::io::BufReader::new(socket);
+            let mut request = String::new();
+            socket.read_line(&mut request).await?;
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                if socket.read_line(&mut header).await? <= 2 {
+                    break;
+                }
+                let header = header.to_ascii_lowercase();
+                if let Some(value) = header.strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let operation = match request.split(' ').next().unwrap() {
+                "HEAD" => "head",
+                "PUT" if request.contains("partNumber=") => "part",
+                "PUT" => "put",
+                "POST" if request.contains("uploadId=") => "complete",
+                "POST" => "create",
+                _ => "abort",
+            };
+            self.seen.lock().unwrap().push(operation);
+
+            if operation == "put" {
+                tokio::time::sleep(self.stall).await;
+            }
+            tokio::io::copy(&mut (&mut socket).take(length), &mut tokio::io::sink()).await?;
+            if matches!(operation, "put" | "complete") {
+                tokio::time::sleep(self.answer).await;
+                self.stored.store(true, Ordering::SeqCst);
+            }
+
+            let (status, body) = match operation {
+                "head" if !self.stored.load(Ordering::SeqCst) => ("404 Not Found", ""),
+                "create" => (
+                    "200 OK",
+                    "<InitiateMultipartUploadResult><UploadId>u</UploadId>\
+                     </InitiateMultipartUploadResult>",
+                ),
+                "complete" => (
+                    "200 OK",
+                    "<CompleteMultipartUploadResult><Key>k</Key></CompleteMultipartUploadResult>",
+                ),
+                _ => ("200 OK", ""),
+            };
+            let length = body.len();
+            let answer = format!(
+                "HTTP/1.1 {status}\r\netag: \"e\"\r\ncontent-length: {length}\r\n\
+                 connection: close\r\n\r\n{body}"
+            );
+            socket.write_all(answer.as_bytes()).await?;
+            socket.shutdown().await
+        }
+
+        fn seen(&self) -> Vec<&'static str> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    /// A file of `size` zeros.
+    fn body(size: u64) -> tempfile::NamedTempFile {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(size).unwrap();
+        file
+    }
+
+    /// More than the socket buffers between client and backend take, so that
+    /// a backend that stops reading stops the client.
+    const LARGE: u64 = 64 * 1024 * 1024;
+
+    /// A large body under the threshold goes up in one PUT, once a HEAD has
+    /// not found it; stored, it is not sent again.
+    #[tokio::test]
+    async fn a_large_body_goes_up_in_one_put() {
+        let (fake, endpoint) = SlowS3::default().start().await;
+        let store = BlobStore::new(config(&endpoint));
+        let file = body(HEAD_FIRST_SIZE);
+
+        assert!(store.put_if_absent("k", file.path()).await.unwrap());
+        assert_eq!(fake.seen(), ["head", "put"]);
+
+        assert!(!store.put_if_absent("k", file.path()).await.unwrap());
+        assert_eq!(fake.seen(), ["head", "put", "head"]);
+    }
+
+    /// A backend that stops reading for longer than the SDK's own 5 s (a busy
+    /// network file system) gets the body once, not again from its start.
+    #[tokio::test]
+    async fn a_put_outlasts_a_pause_of_the_backend() {
+        let (fake, endpoint) = SlowS3 {
+            stall: Duration::from_secs(9),
+            ..Default::default()
+        }
+        .start()
+        .await;
+        let store = BlobStore::new(config(&endpoint));
+
+        assert!(store.put_if_absent("k", body(LARGE).path()).await.unwrap());
+        assert_eq!(fake.seen(), ["head", "put"]);
+    }
+
+    /// A backend that never reads on is given up on all the same.
+    #[tokio::test]
+    async fn a_put_to_a_backend_that_stopped_reading_fails() {
+        let (_fake, endpoint) = SlowS3 {
+            stall: Duration::from_secs(3600),
+            ..Default::default()
+        }
+        .start()
+        .await;
+        let mut store = BlobStore::new(config(&endpoint));
+        store.limits.stall = Duration::from_millis(100);
+
+        let file = body(LARGE);
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            store.put_if_absent("k", file.path()),
+        )
+        .await
+        .expect("the stalled put is given up")
+        .expect_err("the body was never read");
+    }
+
+    /// A PUT, and the complete of a multipart upload, are waited for past the
+    /// fixed timeout when their size allows it, and are not sent again.
+    #[tokio::test]
+    async fn a_large_object_may_take_longer_to_store() {
+        let size = HEAD_FIRST_SIZE;
+        for (multipart_threshold, requests) in [
+            (MAX_SINGLE_PUT, &["head", "put"][..]),
+            (size, &["head", "create", "part", "complete", "head"][..]),
+        ] {
+            let (fake, endpoint) = SlowS3 {
+                answer: Duration::from_secs(2),
+                ..Default::default()
+            }
+            .start()
+            .await;
+            let mut store = BlobStore::new(S3Config {
+                multipart_threshold,
+                ..config(&endpoint)
+            });
+            store.limits.answer = Duration::from_secs(1);
+            store.limits.min_rate = size / 10;
+
+            assert!(store.put_if_absent("k", body(size).path()).await.unwrap());
+            assert_eq!(fake.seen(), requests);
+        }
     }
 
     /// An error that names its cause, like hyper's and hyper-util's.
