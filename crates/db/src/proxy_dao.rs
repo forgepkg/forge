@@ -452,6 +452,19 @@ pub async fn record_listing(pool: &PgPool, repository_id: i64, name: &str) -> sq
     Ok(())
 }
 
+/// When `repository_id`'s upstream last listed any package's versions.
+pub async fn last_listed_at(
+    pool: &PgPool,
+    repository_id: i64,
+) -> sqlx::Result<Option<chrono::DateTime<chrono::Utc>>> {
+    sqlx::query_scalar!(
+        "SELECT max(listed_at) FROM proxy_package_listing WHERE repository_id = $1",
+        repository_id,
+    )
+    .fetch_one(pool)
+    .await
+}
+
 /// What one proxy holds of a package ([`listing_states`]).
 #[derive(Debug, Clone)]
 pub struct ListingState {

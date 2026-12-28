@@ -57,7 +57,15 @@ const repos: BrowseRepo[] = [
     format: 'nuget',
     url: 'https://forge.example.com/repository/releases',
   },
-  { id: 4, name: 'docker-hosted', kind: 'hosted', online: true, format: 'docker' },
+  {
+    id: 4,
+    name: 'docker-hosted',
+    kind: 'hosted',
+    online: true,
+    format: 'docker',
+    registry: 'forge.example.com',
+    pull_prefix: 'forge.example.com/docker-hosted',
+  },
   {
     id: 5,
     name: 'pkgs',
@@ -78,6 +86,8 @@ function page(total: number, ids: string[]): BrowseResult {
       original_id: id,
       latest_version: '1.0.0',
       listed: true,
+      versions: 1,
+      stored_versions: 1,
     })),
   }
 }
@@ -348,7 +358,10 @@ describe('RepoBrowse (per-repo search)', () => {
 
     expect(await screen.findByRole('link', { name: /Alpha/ })).toBeInTheDocument()
     expect(screen.getByRole('checkbox', { name: /prerelease/i })).not.toBeChecked()
-    for (const u of requestsTo('/browse/packages')) {
+    // (`take=1` only counts the packages left out for being prereleases.)
+    for (const u of requestsTo('/browse/packages').filter(
+      (u) => u.searchParams.get('take') !== '1',
+    )) {
       expect(u.searchParams.get('prerelease')).toBeNull()
       expect(u.searchParams.get('skip')).toBeNull()
     }
@@ -394,7 +407,185 @@ describe('RepoBrowse (per-repo search)', () => {
 
     await renderBrowse('/repos/nuget')
 
+    expect(await screen.findByText('Nothing cached yet')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'How to connect' })).toBeInTheDocument()
+  })
+
+  it('says of an empty hosted repository that nothing was published', async () => {
+    mockApi(() => jsonResponse(page(0, [])))
+
+    const router = await renderBrowse('/repos/internal')
+
+    expect(await screen.findByText('No packages yet')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'How to connect' }))
+    expect(await screen.findByRole('region', { name: 'Connect' })).toBeInTheDocument()
+    expect(router.state.location.search).toMatchObject({ view: 'connect' })
+  })
+
+  it('offers to look up upstream what a proxy has not cached, and opens it', async () => {
+    mockApi(() => jsonResponse(page(0, [])))
+    const base = fetchMock.getMockImplementation()!
+    let found = false
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'POST' && String(input).endsWith('/browse/packages/nuget/Serilog/refresh')) {
+        return Promise.resolve(
+          found ? jsonResponse({ id: 'serilog' }) : new Response('package not found', { status: 404 }),
+        )
+      }
+      return base(input, init)
+    })
+
+    const router = await renderBrowse('/repos/nuget?q=Serilog')
+
+    const lookUp = await screen.findByRole('button', { name: 'Look up “Serilog” upstream' })
+    expect(screen.getByText(/No cached package has “Serilog” in its name/)).toBeInTheDocument()
+    await userEvent.click(lookUp)
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'The upstream has no package named Serilog.',
+    )
+
+    found = true
+    await userEvent.click(lookUp)
+    await waitFor(() => expect(router.state.location.pathname).toBe('/packages/nuget/serilog'))
+  })
+
+  it('offers no upstream lookup on a hosted repository, nor for a package that is listed', async () => {
+    mockApi(() => jsonResponse(page(0, [])))
+    await renderBrowse('/repos/internal?q=serilog')
     expect(await screen.findByText('No packages found')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /upstream/ })).toBeNull()
+
+    cleanup()
+    mockApi(() => jsonResponse(page(1, ['Serilog'])))
+    await renderBrowse('/repos/nuget?q=serilog')
+    expect(await screen.findByRole('link', { name: 'Serilog' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /upstream/ })).toBeNull()
+  })
+
+  it('says how many packages are left out for having only prereleases', async () => {
+    mockApi((url) =>
+      jsonResponse(
+        url.searchParams.get('prerelease') === 'true'
+          ? page(3, ['Alpha', 'Beta', 'Gamma'])
+          : page(2, ['Alpha', 'Beta']),
+      ),
+    )
+
+    const router = await renderBrowse('/repos/internal')
+
+    expect(await screen.findByText(/1 more package has only prerelease versions/)).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Include prereleases' }))
+    expect(await screen.findByRole('link', { name: 'Gamma' })).toBeInTheDocument()
+    expect(router.state.location.search).toMatchObject({ prerelease: 'true' })
+    expect(screen.queryByText(/only prerelease versions/)).toBeNull()
+  })
+
+  it('says what a proxy is and how much of a package it has cached', async () => {
+    const hourAgo = new Date(Date.now() - 3_600_000).toISOString()
+    const result = page(1, ['Serilog'])
+    Object.assign(result, { upstream_answered_at: hourAgo })
+    Object.assign(result.items[0]!, {
+      repo_kind: 'proxy',
+      versions: 611,
+      stored_versions: 2,
+      cached_at: hourAgo,
+      description: 'Simple .NET logging',
+    })
+    mockApi(() => jsonResponse(result), undefined, [
+      { ...repos[0]!, upstream: 'https://api.nuget.org/v3/index.json' },
+    ])
+
+    await renderBrowse('/repos/nuget')
+
+    const row = rowOf(await screen.findByRole('link', { name: 'Serilog' }))
+    expect(within(row).getByText('611 · 2 cached')).toBeInTheDocument()
+    expect(within(row).getByText('1 h ago')).toBeInTheDocument()
+    expect(within(row).getByText('Simple .NET logging')).toBeInTheDocument()
+    expect(screen.getByRole('region', { name: 'Cached packages' })).toBeInTheDocument()
+    expect(screen.getByText('The upstream last answered 1 h ago.')).toBeInTheDocument()
+    expect(screen.getByText('https://api.nuget.org/v3/index.json')).toBeInTheDocument()
+  })
+
+  it('does not claim to know the upstream for a reader who is not told', async () => {
+    mockApi(() => jsonResponse(page(0, [])))
+
+    await renderBrowse('/repos/nuget')
+
+    expect(await screen.findByText(/A cache of another registry/)).toBeInTheDocument()
+  })
+
+  it("lists a group's members in order, and where each package comes from", async () => {
+    const result = page(1, ['Acme.Core'])
+    Object.assign(result.items[0]!, {
+      repo: 'all',
+      repo_kind: 'group',
+      source: 'internal',
+      source_kind: 'hosted',
+    })
+    mockApi(() => jsonResponse(result), undefined, [
+      ...repos,
+      { ...repos[0]!, id: 9, name: 'all', kind: 'group', members: ['internal', 'nuget'] },
+    ])
+
+    await renderBrowse('/repos/all')
+
+    const members = await screen.findByRole('list', { name: 'Members, in the order they are asked' })
+    expect(within(members).getAllByRole('link').map((a) => a.getAttribute('href'))).toEqual([
+      '/repos/internal',
+      '/repos/nuget',
+    ])
+    const row = rowOf(await screen.findByRole('link', { name: 'Acme.Core' }))
+    expect(within(row).getByRole('link', { name: 'internal' })).toHaveAttribute(
+      'href',
+      '/repos/internal',
+    )
+  })
+
+  it('says that a group has no member the reader may see', async () => {
+    mockApi(() => jsonResponse(page(0, [])), undefined, [
+      { ...repos[0]!, name: 'all', kind: 'group', members: [] },
+    ])
+
+    await renderBrowse('/repos/all')
+
+    expect(await screen.findByText('No members')).toBeInTheDocument()
+  })
+
+  it("lists an apt proxy's cached files instead of searching packages", async () => {
+    mockApi(() => jsonResponse(page(0, [])), undefined, [
+      {
+        ...repos[0]!,
+        name: 'debian',
+        format: 'apt',
+        options: { distribution: 'bookworm' },
+      },
+    ])
+    const base = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).includes('/browse/cached-files')
+        ? Promise.resolve(
+            jsonResponse({
+              total: 1,
+              items: [
+                {
+                  path: 'pool/main/h/hello/hello_2.10-3_amd64.deb',
+                  size: 53000,
+                  cached_at: new Date().toISOString(),
+                  last_downloaded_at: null,
+                },
+              ],
+            }),
+          )
+        : base(input, init),
+    )
+
+    await renderBrowse('/repos/debian')
+
+    expect(await screen.findByRole('link', { name: 'hello_2.10-3_amd64.deb' })).toHaveAttribute(
+      'href',
+      '/repository/debian/pool/main/h/hello/hello_2.10-3_amd64.deb',
+    )
+    expect(requestsTo('/browse/packages')).toHaveLength(0)
   })
 
   it("names a group's members that could not be searched, next to the others' packages", async () => {
@@ -541,7 +732,7 @@ describe('RepoBrowse connect snippets of package repositories', () => {
   it('shows the dotnet commands of a hosted NuGet repository', async () => {
     mockApi(() => jsonResponse(page(0, [])))
 
-    await renderBrowse('/repos/internal')
+    await renderBrowse('/repos/internal?view=connect')
 
     const connect = await screen.findByRole('region', { name: 'Connect' })
     expect(
@@ -563,7 +754,7 @@ describe('RepoBrowse connect snippets of package repositories', () => {
   it('offers no push command for a proxy', async () => {
     mockApi(() => jsonResponse(page(0, [])))
 
-    await renderBrowse('/repos/nuget')
+    await renderBrowse('/repos/nuget?view=connect')
 
     const connect = await screen.findByRole('region', { name: 'Connect' })
     expect(
@@ -575,7 +766,7 @@ describe('RepoBrowse connect snippets of package repositories', () => {
   it('shows the URL of a repository of another format', async () => {
     mockApi(() => jsonResponse(page(0, [])))
 
-    await renderBrowse('/repos/pkgs')
+    await renderBrowse('/repos/pkgs?view=connect')
 
     const connect = await screen.findByRole('region', { name: 'Connect' })
     expect(
@@ -688,7 +879,7 @@ describe('RepoBrowse of a docker repository (images)', () => {
       () => jsonResponse(imagePage(1, ['alpine'])),
     )
 
-    await renderBrowse('/repos/docker-hosted')
+    await renderBrowse('/repos/docker-hosted?view=connect')
 
     const connect = await screen.findByRole('region', { name: 'Connect' })
     expect(
@@ -743,11 +934,9 @@ describe('RepoBrowse of a docker repository (images)', () => {
 
     await renderBrowse('/repos/docker-hosted')
 
-    expect(await screen.findByText('No images found')).toBeInTheDocument()
-    expect(
-      screen.getByText('This repository does not contain any images yet.'),
-    ).toBeInTheDocument()
-    expect(screen.getByRole('region', { name: 'Connect' })).toBeInTheDocument()
+    expect(await screen.findByText('No images yet')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'How to connect' }))
+    expect(await screen.findByRole('region', { name: 'Connect' })).toBeInTheDocument()
   })
 
   it('labels the image time column "Last cached" on a proxy (#248)', async () => {

@@ -26,6 +26,8 @@
 //!   (`q`, `repo`, `prerelease`, `skip`, `take`) → `{ total, items }`. The SPA
 //!   always passes `repo` (search is per repository); the merged cross-repo
 //!   mode remains for API callers.
+//! * `GET /browse/cached-files` — the files a proxy keeps of an upstream
+//!   whose packages the package search does not know (apt's).
 //! * `GET /browse/packages/{repo}/{id}` — package detail: visible versions with
 //!   per-version metadata + dependency groups parsed from the stored `.nuspec`.
 //!   It reads what Forge holds: a proxy (a group's proxy members) asks its
@@ -57,13 +59,14 @@ use axum::routing::get;
 use axum::Router;
 use chrono::{DateTime, Utc};
 use forge_core::auth::principal::Principal;
+use forge_core::authz::PackageFilter;
 use forge_core::format::Format;
 use forge_core::repo::delay::{AppliedDelay, PackageDelay, PackageGate};
 use forge_core::repo::group::{GroupRepo, MemberVersions};
 use forge_core::repo::proxy::ProxyRepo;
 use forge_core::repo::{RegistrationEntry, RepoReadOps, SearchParams};
 use forge_db::model::{RepoKind, Repository};
-use forge_db::{component_dao, proxy_dao, repository_dao};
+use forge_db::{component_dao, proxy_dao, raw_dao, repository_dao};
 use forge_format_api::Storage;
 use serde::{Deserialize, Serialize};
 
@@ -122,6 +125,16 @@ pub struct BrowseRepo {
     /// other repository.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pull_prefix: Option<String>,
+    /// A proxy's upstream (its `remote_url`), for a global admin alone: it
+    /// is configuration, which only the admin API shows, and can name an
+    /// internal host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
+    /// A group's direct members the caller may read, by name, in the order
+    /// they are asked. One they may not read is left out, as it is when they
+    /// read the group. Absent for the other kinds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub members: Option<Vec<String>>,
     /// What the repository holds: `packages`, `files` (a files format: raw,
     /// browsed through its listings) or `images` (docker).
     pub storage: &'static str,
@@ -159,12 +172,33 @@ pub async fn list_repos(
         Err(e) => return db_error(e),
     };
 
+    let admin = state.authz.is_global_admin(&principal).await;
+    let mut readable: HashMap<i64, &str> = HashMap::new();
+    for repo in &repos {
+        if state.authz.can_read(&principal, repo).await {
+            readable.insert(repo.id, repo.name.as_str());
+        }
+    }
+    let mut members: HashMap<i64, Vec<String>> = HashMap::new();
+    if repos.iter().any(|r| r.kind() == RepoKind::Group) {
+        match repository_dao::all_group_members(&state.pool).await {
+            Ok(memberships) => {
+                for (group, member) in memberships {
+                    if let Some(name) = readable.get(&member) {
+                        members.entry(group).or_default().push(name.to_string());
+                    }
+                }
+            }
+            Err(e) => return db_error(e),
+        }
+    }
+
     let mut out = Vec::new();
     for repo in &repos {
         if query.format.as_ref().is_some_and(|f| *f != repo.format) {
             continue;
         }
-        if state.authz.can_read(&principal, repo).await {
+        if readable.contains_key(&repo.id) {
             let images = state.formats.stores_images(&repo.format);
             let (registry, pull_prefix) = if images {
                 let (registry, prefix) = crate::browse_images::pull_prefix(&state, repo);
@@ -185,6 +219,9 @@ pub async fn list_repos(
                     .map(|_| crate::formats::repository_url(&state, &repo.name)),
                 registry,
                 pull_prefix,
+                upstream: repo.remote_url.clone().filter(|_| admin),
+                members: (repo.kind() == RepoKind::Group)
+                    .then(|| members.remove(&repo.id).unwrap_or_default()),
                 storage: state.storage(&repo.format).as_str(),
                 options: repo.format_options().into_iter().collect(),
             });
@@ -239,6 +276,29 @@ pub struct BrowseItem {
     /// Whether the latest version is listed (always true for search hits, kept
     /// for forward-compatibility with unlisted-aware browse).
     pub listed: bool,
+    /// The latest version's description, when its cached manifest has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// How many versions the search finds of it (without `prerelease`, the
+    /// stable ones).
+    pub versions: usize,
+    /// How many versions are stored here: published to a hosted repository,
+    /// or downloaded once through a proxy (whose other versions Forge knows
+    /// from the upstream's listing).
+    pub stored_versions: i64,
+    /// When the last of them was stored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stored_at: Option<DateTime<Utc>>,
+    /// When a proxy's upstream last listed the package's versions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_at: Option<DateTime<Utc>>,
+    /// Through a group, the member the row is from (which the caller may
+    /// read): the first, by priority, that serves the package.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The kind of `source`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_kind: Option<String>,
 }
 
 /// `GET /browse/packages` response.
@@ -253,6 +313,10 @@ pub struct BrowseResult {
     /// are missing from `items` and `total`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<String>,
+    /// For the search of one proxy: when its upstream last answered for any
+    /// package.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_answered_at: Option<DateTime<Utc>>,
 }
 
 /// `GET /browse/packages` — cross-repository search.
@@ -330,7 +394,14 @@ pub async fn search_packages(
     };
 
     let mut total = 0usize;
-    let mut all: Vec<BrowseItem> = Vec::new();
+    // The proxy a search of one repository is of.
+    let proxy = readable
+        .first()
+        .filter(|r| query.repo.is_some() && r.kind() == RepoKind::Proxy)
+        .map(|r| r.id);
+    // Each hit, with the id of the repository it comes from (a group's
+    // member).
+    let mut all: Vec<(i64, BrowseItem)> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     for repo in readable {
         // A merged search goes on without a repository that cannot be read
@@ -372,14 +443,32 @@ pub async fn search_packages(
                     }
                 }
                 for hit in result.hits {
-                    all.push(BrowseItem {
-                        repo: repo.name.clone(),
-                        repo_kind: repo.kind.clone(),
-                        id: format.lower_id(&hit.original_id),
-                        original_id: hit.original_id,
-                        latest_version: hit.latest_version,
-                        listed: true,
-                    });
+                    let source = hit
+                        .member
+                        .and_then(|member| repos.iter().find(|r| r.id == member));
+                    let description = description_of(
+                        format.as_ref(),
+                        hit.manifest_summary.as_ref(),
+                        hit.nuspec_bytes.as_deref(),
+                    );
+                    all.push((
+                        source.map_or(repo.id, |r| r.id),
+                        BrowseItem {
+                            repo: repo.name.clone(),
+                            repo_kind: repo.kind.clone(),
+                            id: format.lower_id(&hit.original_id),
+                            original_id: hit.original_id,
+                            latest_version: hit.latest_version,
+                            listed: true,
+                            description,
+                            versions: hit.versions.len(),
+                            stored_versions: 0,
+                            stored_at: None,
+                            cached_at: None,
+                            source: source.map(|r| r.name.clone()),
+                            source_kind: source.map(|r| r.kind.clone()),
+                        },
+                    ));
                 }
             }
             Err(e) if query.repo.is_some() => return read_err(e),
@@ -391,8 +480,8 @@ pub async fn search_packages(
     }
 
     // Stable global ordering: by id, then repo.
-    all.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.repo.cmp(&b.repo)));
-    let items = if merged {
+    all.sort_by(|(_, a), (_, b)| a.id.cmp(&b.id).then_with(|| a.repo.cmp(&b.repo)));
+    let page: Vec<(i64, BrowseItem)> = if merged {
         all.into_iter()
             .skip(query.skip)
             .take(query.effective_take())
@@ -400,12 +489,170 @@ pub async fn search_packages(
     } else {
         all
     };
+    let items = with_facts(&state, page).await;
+    let upstream_answered_at = match proxy {
+        Some(proxy) => proxy_dao::last_listed_at(&state.pool, proxy)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "browse: when the upstream last answered could not be read");
+                None
+            }),
+        None => None,
+    };
     Json(BrowseResult {
         total,
         items,
         failed,
+        upstream_answered_at,
     })
     .into_response()
+}
+
+/// The page's items with what the repository each comes from holds of its
+/// package. Best effort: a failure to read it leaves the rows without.
+async fn with_facts(state: &AppState, page: Vec<(i64, BrowseItem)>) -> Vec<BrowseItem> {
+    let (ids, mut items): (Vec<i64>, Vec<BrowseItem>) = page.into_iter().unzip();
+    let names: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
+    match component_dao::package_facts(&state.pool, &ids, &names).await {
+        Ok(facts) => {
+            for (item, facts) in items.iter_mut().zip(facts) {
+                item.stored_versions = facts.stored_versions;
+                item.stored_at = facts.stored_at;
+                item.cached_at = facts.listed_at;
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "browse: what is stored of the listed packages could not be read");
+        }
+    }
+    items
+}
+
+/// The description in a version's stored manifest summary, or in the one
+/// `format` makes of its `manifest`.
+fn description_of(
+    format: &dyn Format,
+    summary: Option<&serde_json::Value>,
+    manifest: Option<&[u8]>,
+) -> Option<String> {
+    let made = match (summary, manifest) {
+        (None, Some(manifest)) => format.manifest_summary(manifest),
+        _ => None,
+    };
+    let summary = summary.or(made.as_ref())?;
+    // npm's is at the top, NuGet's among the `.nuspec`'s metadata.
+    let description = summary
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| summary.pointer("/metadata/description")?.as_str())
+        .filter(|d| !d.trim().is_empty())
+        .map(str::to_string);
+    description
+}
+
+/// Query parameters for `GET /browse/cached-files`.
+#[derive(Debug, Deserialize)]
+pub struct CachedFilesQuery {
+    pub repo: String,
+    /// Only files whose path contains this, in any case.
+    #[serde(default)]
+    pub q: String,
+    /// Only files whose path ends in this (`.deb`).
+    #[serde(default)]
+    pub suffix: String,
+    #[serde(default)]
+    pub skip: usize,
+    #[serde(default)]
+    pub take: usize,
+}
+
+/// One file of `GET /browse/cached-files`.
+#[derive(Debug, Serialize)]
+pub struct CachedFile {
+    pub path: String,
+    pub size: i64,
+    /// When Forge first fetched it from the upstream.
+    pub cached_at: DateTime<Utc>,
+    pub last_downloaded_at: Option<DateTime<Utc>>,
+}
+
+/// `GET /browse/cached-files` response.
+#[derive(Debug, Serialize)]
+pub struct CachedFiles {
+    pub total: i64,
+    pub items: Vec<CachedFile>,
+    /// The caller may read only some of the repository's packages. Which
+    /// package a file belongs to is its format's to say, so none is listed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub restricted: bool,
+}
+
+/// `GET /browse/cached-files?repo=…` — the upstream files a proxy of a
+/// package format keeps as they are (apt's). They are no packages to the
+/// package search, which finds none in such a proxy.
+pub async fn cached_files(
+    State(state): State<AppState>,
+    Query(query): Query<CachedFilesQuery>,
+    req: axum::extract::Request,
+) -> Response {
+    let principal = principal_of(&req);
+    if let Some(denied) = require_user(&principal) {
+        return denied;
+    }
+    let repo = match repository_dao::find_repository_by_name(&state.pool, &query.repo).await {
+        Ok(Some(r))
+            if state.storage(&r.format) == Storage::Packages
+                && state.authz.can_read(&principal, &r).await =>
+        {
+            r
+        }
+        Ok(_) => return no_such_repository(&state, &principal).await,
+        Err(e) => return db_error(e),
+    };
+    if repo.kind() != RepoKind::Proxy {
+        return (StatusCode::BAD_REQUEST, "only a proxy caches files").into_response();
+    }
+    if !matches!(
+        state.authz.package_filter(&principal, &repo).await,
+        PackageFilter::AllowAll
+    ) {
+        return Json(CachedFiles {
+            total: 0,
+            items: Vec::new(),
+            restricted: true,
+        })
+        .into_response();
+    }
+    let take = match query.take {
+        0 => DEFAULT_TAKE,
+        n => n.min(MAX_TAKE),
+    };
+    match raw_dao::search_files(
+        &state.pool,
+        repo.id,
+        &query.q,
+        &query.suffix,
+        i64::try_from(query.skip).unwrap_or(i64::MAX),
+        take as i64,
+    )
+    .await
+    {
+        Ok((total, files)) => Json(CachedFiles {
+            total,
+            items: files
+                .into_iter()
+                .map(|file| CachedFile {
+                    path: file.path,
+                    size: file.size,
+                    cached_at: file.created_at,
+                    last_downloaded_at: file.last_downloaded_at,
+                })
+                .collect(),
+            restricted: false,
+        })
+        .into_response(),
+        Err(e) => db_error(e),
+    }
 }
 
 /// Delay status of a proxy version on the detail view.
@@ -448,6 +695,10 @@ pub struct DetailVersion {
     pub delay_released_at: Option<DateTime<Utc>>,
     /// Retention status — reserved; always `null`.
     pub retention_status: Option<String>,
+    /// Through a group, the member the version is served from, or whose
+    /// upstream has it. The caller may read it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// One dependency within a dependency group.
@@ -471,6 +722,7 @@ pub struct PackageDetail {
     pub repo_kind: String,
     pub id: String,
     pub original_id: String,
+    /// Ascending, the versions still inside the package delay among them.
     pub versions: Vec<DetailVersion>,
     /// Dependency groups keyed by normalized version string. A version
     /// without dependencies has an empty list; one whose metadata Forge does
@@ -696,7 +948,7 @@ async fn cached_detail(
     // so the UI can render a delay badge for content that exists but is not yet
     // downloadable. A package whose *only* versions are delayed is still a real
     // package, so we must not 404 it just because `versions` is empty.
-    let (mut gates, delayed) = match delays_of(state, &proxies, lower).await {
+    let (mut gates, delayed) = match delays_of(state, &proxies, group.is_some(), lower).await {
         Ok(delays) => delays,
         Err(e) => return db_error(e),
     };
@@ -804,12 +1056,14 @@ async fn cached_detail(
                 .get(&holder.id)
                 .and_then(|g| g.released.get(&v.version).copied()),
             retention_status: None,
+            source: group.map(|_| holder.name.clone()),
         });
     }
 
     // Append the still-delayed proxy versions gathered above (with their ETA) so
     // the UI can render a delay badge alongside any downloadable versions.
     detail_versions.extend(delayed);
+    detail_versions.sort_by(|a, b| format.compare_versions(&a.version, &b.version));
 
     let tags = ops.tags(&repo.name, lower).await.unwrap_or_else(|e| {
         tracing::warn!(error = %e, "browse: tags lookup failed");
@@ -817,17 +1071,11 @@ async fn cached_detail(
     });
     let latest = latest_entry(format.as_ref(), &tags, &registration);
     let description = latest.and_then(|entry| {
-        let summary = entry.manifest_summary.as_ref();
-        summary
-            .and_then(|s| s.get("description"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .or_else(|| {
-                forge_format_nuget::nuspec::summary_of(summary, entry.nuspec_bytes.as_deref())
-                    .metadata
-                    .description
-            })
-            .filter(|d| !d.trim().is_empty())
+        description_of(
+            format.as_ref(),
+            entry.manifest_summary.as_ref(),
+            entry.nuspec_bytes.as_deref(),
+        )
     });
     // The manifest is read for its README alone, so only for a format that
     // has one (#537): a read of it is a blob read, and on a proxy the
@@ -911,13 +1159,18 @@ fn served_by(members: &[MemberVersions]) -> HashMap<String, Repository> {
 async fn delays_of(
     state: &AppState,
     proxies: &[Repository],
+    through_group: bool,
     lower: &str,
 ) -> Result<(HashMap<i64, PackageGate>, Vec<DetailVersion>), sqlx::Error> {
     let mut gates = HashMap::with_capacity(proxies.len());
     let mut delayed = Vec::new();
     for proxy in proxies {
         let gate = package_gate(state, proxy, lower).await?;
-        delayed.extend(delayed_proxy_versions(state, proxy, lower, &gate).await?);
+        let held_back = delayed_proxy_versions(state, proxy, lower, &gate).await?;
+        delayed.extend(held_back.into_iter().map(|version| DetailVersion {
+            source: through_group.then(|| proxy.name.clone()),
+            ..version
+        }));
         gates.insert(proxy.id, gate);
     }
     Ok((gates, delayed))
@@ -1304,6 +1557,7 @@ async fn delayed_proxy_versions(
             delayed_until: Some(available_at),
             delay_released_at: None,
             retention_status: None,
+            source: None,
         });
     }
     Ok(out)
@@ -1355,6 +1609,7 @@ pub fn browse_router() -> Router<AppState> {
     Router::new()
         .route("/browse/repos", get(list_repos))
         .route("/browse/packages", get(search_packages))
+        .route("/browse/cached-files", get(cached_files))
         .route("/browse/packages/{repo}/{id}", get(package_detail))
         .route(
             "/browse/packages/{repo}/{id}/refresh",

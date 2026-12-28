@@ -11,18 +11,24 @@ import { Icon, type IconName } from './icons'
 export function Table({
   caption,
   dense = false,
+  stack = false,
   className,
   children,
 }: {
   /** A caption for assistive technology (visually hidden). */
   caption?: string
   dense?: boolean
+  /**
+   * On a phone, each row becomes a block (its lead cell, then the other cells
+   * after their `label`) instead of the table scrolling sideways.
+   */
+  stack?: boolean
   className?: string
   children: ReactNode
 }) {
   return (
     <div className={clsx('fg-table-wrap', className)}>
-      <table className={clsx('fg-table', dense && 'fg-table--dense')}>
+      <table className={clsx('fg-table', dense && 'fg-table--dense', stack && 'fg-table--stack')}>
         {caption && <caption className="fg-sr">{caption}</caption>}
         {children}
       </table>
@@ -81,9 +87,12 @@ export function TableCell({
   align,
   nowrap = false,
   lead = false,
+  label,
   className,
   ...props
 }: ComponentPropsWithoutRef<'td'> & {
+  /** What the cell is, shown before it where a `stack` table is stacked. */
+  label?: string
   align?: 'left' | 'right'
   nowrap?: boolean
   lead?: boolean
@@ -91,6 +100,7 @@ export function TableCell({
   return (
     <td
       {...props}
+      data-label={label}
       className={clsx(
         align === 'right' && 'is-right',
         nowrap && 'is-nowrap',

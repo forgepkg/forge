@@ -1,44 +1,28 @@
-import { useEffect, useState, type ReactNode } from 'react'
-import { createFileRoute, Link, useNavigate, useRouter } from '@tanstack/react-router'
+import { useEffect, useId, useState, type ReactNode } from 'react'
+import { createFileRoute, useNavigate, useRouter } from '@tanstack/react-router'
 
-import {
-  browseReposQueryOptions,
-  isRepositoryOffline,
-  type BrowseItem,
-} from '~/api/packages'
-import type { ImageItem, ImagesResult } from '~/api/images'
+import { browseReposQueryOptions, type BrowseRepo } from '~/api/packages'
 import { useBrowseRepos } from '~/queries/useBrowseRepos'
-import { usePackageSearch } from '~/queries/usePackageSearch'
-import { useImageSearch } from '~/queries/useImageSearch'
-import { formatDateTime } from '~/lib/oci'
+import { contentsOf } from '~/lib/repositories'
 import { searchFlag, searchInt } from '~/lib/search'
 import { SearchBox } from '~/components/SearchBox'
-import { ErrorState, RepositoryOfflineState } from '~/components/ErrorState'
-import { EmptyState } from '~/components/EmptyState'
+import { ErrorState } from '~/components/ErrorState'
+import { CachedPackageFiles } from '~/components/CachedPackageFiles'
 import { DockerConnect } from '~/components/DockerConnect'
+import { GroupMembers, repoDescription } from '~/components/RepoAbout'
+import { ImageList } from '~/components/ImageList'
 import { PackageConnect } from '~/components/PackageConnect'
-import { RawBrowser } from '~/components/RawBrowser'
+import { PackageList } from '~/components/PackageList'
+import { RawBrowser, RawConnect } from '~/components/RawBrowser'
 import { AptIndex } from '~/components/AptIndex'
 import {
   Button,
   Checkbox,
-  Columns,
-  Icon,
-  Notice,
   Page,
   PageHeader,
-  Paginator,
-  Panel,
   Skeleton,
   StatusBadge,
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-  Toolbar,
-  Version,
+  Tabs,
   formatIcon,
 } from '~/components/ui'
 import { useMe } from '~/queries/useMe'
@@ -47,8 +31,9 @@ import { useMe } from '~/queries/useMe'
  * Validated per-repo search params (shareable / deep-linkable URL state). All
  * keys are optional so links *to* the repo screen need not restate them; the
  * route component reads them with concrete defaults applied below.
- * (`prerelease` only applies to NuGet repositories; `path` and `after` — the
- * directory and the page — to raw ones.)
+ * (`prerelease` only applies to formats that have prereleases; `path` and
+ * `after` — the directory and the page — to raw repositories.) `view` is the
+ * open tab: the contents, or how to connect a client.
  */
 interface RepoBrowseSearch {
   q?: string
@@ -56,9 +41,8 @@ interface RepoBrowseSearch {
   skip?: number
   path?: string
   after?: string
+  view?: 'connect'
 }
-
-const PAGE_SIZE = 20
 
 export const Route = createFileRoute('/_app/repos/$repo')({
   validateSearch: (search: Record<string, unknown>): RepoBrowseSearch => {
@@ -71,6 +55,7 @@ export const Route = createFileRoute('/_app/repos/$repo')({
       skip: undefined,
       path: undefined,
       after: undefined,
+      view: undefined,
     }
     if (typeof search.q === 'string' && search.q.length > 0) out.q = search.q
     if (searchFlag(search.prerelease)) out.prerelease = true
@@ -84,6 +69,7 @@ export const Route = createFileRoute('/_app/repos/$repo')({
     if (typeof search.after === 'string' && search.after.length > 0) {
       out.after = search.after
     }
+    if (search.view === 'connect') out.view = 'connect'
     return out
   },
   // The repository's format decides what this screen lists (NuGet packages or
@@ -112,13 +98,14 @@ export const Route = createFileRoute('/_app/repos/$repo')({
 })
 
 /**
- * One repository's contents: the second level of the folder view, with the
- * per-repo search box — packages (plus the client snippets of the format:
- * `dotnet nuget`, or the URL) for a package repository,
- * images (plus the `docker login` / `pull` snippets) for a docker one. The query is debounced
- * into the URL search params (so it is shareable and survives reload) and fed
- * to `usePackageSearch` / `useImageSearch` scoped to this repository, which
- * keep the previous page visible while the next loads.
+ * One repository: what it is (published to, a cache of an upstream, a group of
+ * members), and under two tabs what it holds and how to connect a client. The
+ * contents take the full width; the commands are needed once per machine, and
+ * have a URL of their own (`?view=connect`).
+ *
+ * The list depends on the format: packages, images, files, or for an apt proxy
+ * the package files it has cached. The search is debounced into the URL search
+ * params (so it is shareable and survives reload).
  */
 function RepoBrowse() {
   const { repo } = Route.useParams()
@@ -126,15 +113,15 @@ function RepoBrowse() {
   const q = raw.q ?? ''
   const prerelease = raw.prerelease ?? false
   const skip = raw.skip ?? 0
+  const view = raw.view ?? 'contents'
   const navigate = useNavigate({ from: Route.fullPath })
   const router = useRouter()
   const repos = useBrowseRepos()
-  // Unknown here (not readable, or gone): treated as NuGet, whose search
-  // answers with the server's verdict.
+  // Unknown here (not readable, or gone): its package search answers with the
+  // server's verdict.
   const info = repos.data?.find((r) => r.name === repo)
-  const isDocker = info?.format === 'docker'
-  const isRaw = info?.format === 'raw'
   const me = useMe()
+  const tabs = useId()
 
   // Local input mirrors the URL `q` but updates on every keystroke; a debounce
   // pushes it into the URL (and thus the query key) so we don't fetch per char.
@@ -184,12 +171,116 @@ function RepoBrowse() {
     void navigate({ search: { q, prerelease: next, skip: 0 } })
   }
 
+  function open(next: 'contents' | 'connect') {
+    // What is searched, or the directory, stays for the way back.
+    void navigate({
+      search: (prev) => ({ ...prev, view: next === 'connect' ? next : undefined }),
+      // A tab is no step of its own: Back leaves the repository.
+      replace: true,
+    })
+  }
+
   const isAdmin = me.data?.is_admin === true
-  const description = isDocker
-    ? 'Search and browse the images in this repository.'
-    : isRaw
-      ? 'Browse the files in this repository.'
-      : 'Search and browse the packages in this repository.'
+  const contents = contentsOf(info?.format)
+  const connect = info && (
+    <Button size="sm" icon="Terminal" onClick={() => open('connect')}>
+      How to connect
+    </Button>
+  )
+
+  function contentsView(): ReactNode {
+    if (info?.format === 'raw') {
+      return (
+        <RawBrowser
+          repo={repo}
+          kind={info.kind}
+          url={info.url}
+          path={raw.path ?? ''}
+          after={raw.after}
+          isAdmin={isAdmin}
+          connect={connect}
+          onNavigate={(path, after) =>
+            void navigate({
+              search: {
+                ...(path !== '' ? { path } : {}),
+                ...(after ? { after } : {}),
+              },
+            })
+          }
+        />
+      )
+    }
+    const searchBox = (
+      <SearchBox
+        value={input}
+        onChange={setInput}
+        label={`Search ${contents}`}
+        placeholder={
+          info?.kind === 'proxy' ? `Search cached ${contents}…` : `Search ${contents}…`
+        }
+        className="min-w-0 flex-[1_1_280px]"
+      />
+    )
+    if (info?.format === 'docker') {
+      return (
+        <ImageList
+          info={info}
+          q={q}
+          skip={skip}
+          onSkipChange={setSkip}
+          connect={connect}
+          toolbar={searchBox}
+        />
+      )
+    }
+    return (
+      <>
+        {info?.format === 'apt' && info.options?.distribution && (
+          <AptIndex
+            key={`${repo}:${info.options.distribution}`}
+            repo={repo}
+            kind={info.kind}
+            distribution={info.options.distribution}
+          />
+        )}
+        {info?.format === 'apt' && info.kind === 'proxy' ? (
+          <CachedPackageFiles
+            info={info}
+            q={q}
+            skip={skip}
+            onSkipChange={setSkip}
+            connect={connect}
+            toolbar={searchBox}
+          />
+        ) : (
+          <PackageList
+            repo={repo}
+            info={info}
+            repos={repos.data ?? []}
+            q={q}
+            prerelease={prerelease}
+            skip={skip}
+            onSkipChange={setSkip}
+            onShowPrereleases={() => togglePrerelease(true)}
+            connect={connect}
+            toolbar={
+              <>
+                {searchBox}
+                {/* apt has no prereleases: a `-` starts the Debian revision. */}
+                {info?.format !== 'apt' && (
+                  <Checkbox
+                    label="Include prerelease versions"
+                    checked={prerelease}
+                    onChange={(checked) => togglePrerelease(checked)}
+                  />
+                )}
+              </>
+            }
+          />
+        )}
+      </>
+    )
+  }
 
   return (
     <Page>
@@ -197,11 +288,12 @@ function RepoBrowse() {
         title={repo}
         icon={info ? formatIcon(info.format) : undefined}
         crumbs={[{ label: 'Repositories', to: '/' }, { label: repo }]}
-        description={description}
+        description={info && repoDescription(info)}
         kind={info?.kind}
         format={info?.format}
         actions={
-          isAdmin && (
+          isAdmin &&
+          info && (
             <Button
               href={`/manage/repositories/${encodeURIComponent(repo)}`}
               icon="Sliders"
@@ -215,7 +307,7 @@ function RepoBrowse() {
           <StatusBadge
             title={
               info.kind === 'proxy'
-                ? 'Offline: shows only the packages Forge has cached'
+                ? 'Offline: serves only what Forge has cached'
                 : 'Offline for maintenance'
             }
           >
@@ -232,462 +324,53 @@ function RepoBrowse() {
         />
       ) : repos.isLoading ? (
         <Skeleton variant="table" label="Loading repository…" />
-      ) : isRaw && info ? (
-        <RawBrowser
-          repo={repo}
-          kind={info.kind}
-          url={info.url}
-          path={raw.path ?? ''}
-          after={raw.after}
-          isAdmin={isAdmin}
-          onNavigate={(path, after) =>
-            void navigate({
-              search: {
-                ...(path !== '' ? { path } : {}),
-                ...(after ? { after } : {}),
-              },
-            })
-          }
-        />
-      ) : isDocker ? (
-        <ImageBrowse
-          repo={repo}
-          repoKind={info?.kind}
-          canPush={info?.kind === 'hosted'}
-          q={q}
-          skip={skip}
-          onSkipChange={setSkip}
-          toolbar={
-            <SearchBox
-              value={input}
-              onChange={setInput}
-              label="Search images"
-              placeholder="Search images…"
-              className="min-w-0 flex-[1_1_280px]"
-            />
-          }
-        />
-      ) : (
-        <Columns
-          aside={
-            info?.url && (
-              <PackageConnect
-                format={info.format}
-                repo={repo}
-                url={info.url}
-                kind={info.kind}
-                options={info.options}
-                canPush={info.kind === 'hosted'}
-              />
-            )
-          }
-          asideLabel="Connect"
-        >
-          {info?.format === 'apt' && info.options?.distribution && (
-            <AptIndex
-              key={`${repo}:${info.options.distribution}`}
-              repo={repo}
-              kind={info.kind}
-              distribution={info.options.distribution}
-            />
-          )}
-          <PackageBrowse
-            repo={repo}
-            q={q}
-            prerelease={prerelease}
-            skip={skip}
-            onSkipChange={setSkip}
-            toolbar={
-              <>
-                <SearchBox
-                  value={input}
-                  onChange={setInput}
-                  className="min-w-0 flex-[1_1_280px]"
-                />
-                {/* apt has no prereleases: a `-` starts the Debian revision. */}
-                {info?.format !== 'apt' && (
-                  <Checkbox
-                    label="Include prerelease versions"
-                    checked={prerelease}
-                    onChange={(checked) => togglePrerelease(checked)}
-                  />
-                )}
-              </>
-            }
+      ) : info ? (
+        <>
+          <GroupMembers repo={info} repos={repos.data ?? []} />
+          <Tabs
+            label="Repository views"
+            idPrefix={tabs}
+            value={view}
+            onChange={open}
+            items={[
+              { id: 'contents', label: contents[0]!.toUpperCase() + contents.slice(1) },
+              { id: 'connect', label: 'Connect' },
+            ]}
           />
-        </Columns>
+          <div
+            role="tabpanel"
+            id={`${tabs}-${view}`}
+            aria-labelledby={`${tabs}-tab-${view}`}
+            className="fg-page"
+          >
+            {view === 'connect' ? <Connect info={info} path={raw.path ?? ''} /> : contentsView()}
+          </div>
+        </>
+      ) : (
+        contentsView()
       )}
     </Page>
   )
 }
 
-/** A NuGet repository's packages (`usePackageSearch` scoped to the repo). */
-function PackageBrowse({
-  repo,
-  q,
-  prerelease,
-  skip,
-  onSkipChange,
-  toolbar,
-}: {
-  repo: string
-  q: string
-  prerelease: boolean
-  skip: number
-  onSkipChange: (next: number) => void
-  toolbar: ReactNode
-}) {
-  const search = usePackageSearch({ q, repo, prerelease, skip, take: PAGE_SIZE })
-  return (
-    <Panel
-      title="Packages"
-      count={search.data ? search.data.total : undefined}
-      flush
-    >
-      <Toolbar>{toolbar}</Toolbar>
-      <RepoBrowseResults
-      isLoading={search.isLoading}
-      isError={search.isError}
-      offline={isRepositoryOffline(search.error)}
-      noSuchRepository={search.error?.status === 404 || search.error?.status === 403}
-      errorMessage={search.error?.message}
-      onRetry={() => void search.refetch()}
-      total={search.data?.total ?? 0}
-      items={search.data?.items ?? []}
-      failed={search.data?.failed ?? []}
-      hasQuery={q.length > 0}
-      skip={skip}
-      onSkipChange={onSkipChange}
-      />
-    </Panel>
-  )
-}
-
-function RepoBrowseResults({
-  isLoading,
-  isError,
-  offline,
-  noSuchRepository,
-  errorMessage,
-  onRetry,
-  total,
-  items,
-  failed,
-  hasQuery,
-  skip,
-  onSkipChange,
-}: {
-  isLoading: boolean
-  isError: boolean
-  /** The search failed because the repository is offline (503). */
-  offline: boolean
-  /** The search failed because there is no such repository to this user. */
-  noSuchRepository: boolean
-  errorMessage?: string
-  onRetry: () => void
-  total: number
-  items: BrowseItem[]
-  /** A group's members that could not be searched. */
-  failed: string[]
-  hasQuery: boolean
-  skip: number
-  onSkipChange: (next: number) => void
-}) {
-  if (isError && offline) {
-    return <RepositoryOfflineState onRetry={onRetry} />
-  }
-
-  if (isError && noSuchRepository) {
+/** The client commands of a repository, by its format. */
+function Connect({ info, path }: { info: BrowseRepo; path: string }) {
+  const canPush = info.kind === 'hosted'
+  if (info.registry && info.pull_prefix) {
     return (
-      <EmptyState title="Repository not found" icon="Repository" bordered={false}>
-        There is no repository of this name, or this account may not read it.
-      </EmptyState>
+      <DockerConnect registry={info.registry} pullPrefix={info.pull_prefix} canPush={canPush} />
     )
   }
-
-  if (isError) {
-    return (
-      <ErrorState
-        title="Could not load packages"
-        message={errorMessage}
-        onRetry={onRetry}
-      />
-    )
-  }
-
-  // First load (no previous page kept): the shape of the table.
-  if (isLoading) {
-    return <Skeleton variant="table" label="Loading packages…" />
-  }
-
-  // `skip` past the last result (an old bookmark, or packages deleted since):
-  // the repository is not empty, only this page is.
-  if (items.length === 0 && total > 0 && skip > 0) {
-    return <PastLastPage noun="packages" total={total} />
-  }
-
-  const missing = failed.length > 0 && (
-    <div className="p-4">
-      <Notice
-        tone="warn"
-        title={`${failed.join(', ')} could not be searched`}
-        action={
-          <Button size="sm" icon="Refresh" onClick={onRetry}>
-            Retry
-          </Button>
-        }
-      >
-        {failed.length === 1 ? 'This member is' : 'These members are'} offline or failed to
-        answer. Packages only {failed.length === 1 ? 'it has' : 'they have'} are missing here.
-      </Notice>
-    </div>
-  )
-
-  if (items.length === 0 && missing) return missing
-
-  if (items.length === 0) {
-    return (
-      <EmptyState title="No packages found" bordered={false}>
-        {hasQuery
-          ? 'Try a different search term or include prerelease versions.'
-          : 'This repository does not contain any packages yet.'}
-      </EmptyState>
-    )
-  }
-
+  if (!info.url) return null
+  if (info.format === 'raw') return <RawConnect base={info.url} path={path} canUpload={canPush} />
   return (
-    <>
-      {missing}
-      <Table caption="Packages">
-        <TableHead>
-          <TableHeader>Package</TableHeader>
-          <TableHeader width="200px">Latest version</TableHeader>
-        </TableHead>
-        <TableBody>
-          {items.map((item) => (
-            <TableRow key={`${item.repo}/${item.id}`}>
-              <TableCell lead>
-                <Link
-                  to="/packages/$repo/$id"
-                  params={{ repo: item.repo, id: item.id }}
-                  className="fg-link-strong"
-                >
-                  <Icon name="Package" size={16} />
-                  <span>{item.original_id}</span>
-                </Link>
-              </TableCell>
-              <TableCell>
-                <Version value={item.latest_version} listed={item.listed} />
-              </TableCell>
-            </TableRow>
-          ))}
-        </TableBody>
-      </Table>
-      <Paginator skip={skip} take={PAGE_SIZE} total={total} onSkipChange={onSkipChange} />
-    </>
-  )
-}
-
-/**
- * A docker repository's images (`useImageSearch`) and, once the first page
- * names the registry, the connect snippets (login / pull; push for hosted).
- */
-function ImageBrowse({
-  repo,
-  repoKind,
-  canPush,
-  q,
-  skip,
-  onSkipChange,
-  toolbar,
-}: {
-  repo: string
-  /** `hosted` | `proxy` | `group`; unknown while the repository list loads. */
-  repoKind: string | undefined
-  canPush: boolean
-  q: string
-  skip: number
-  onSkipChange: (next: number) => void
-  toolbar: ReactNode
-}) {
-  const search = useImageSearch({ repo, q, skip, take: PAGE_SIZE })
-  return (
-    <Columns
-      aside={
-        search.data && (
-          <DockerConnect
-            registry={search.data.registry}
-            pullPrefix={search.data.pull_prefix}
-            canPush={canPush}
-          />
-        )
-      }
-      asideLabel="Connect"
-    >
-      <Panel
-        title="Images"
-        count={search.data ? search.data.total : undefined}
-        flush
-      >
-        <Toolbar>{toolbar}</Toolbar>
-        <ImageBrowseResults
-        isLoading={search.isLoading}
-        isError={search.isError}
-        offline={isRepositoryOffline(search.error)}
-        errorMessage={search.error?.message}
-        onRetry={() => void search.refetch()}
-        result={search.data}
-        repo={repo}
-        repoKind={repoKind}
-        hasQuery={q.length > 0}
-        skip={skip}
-          onSkipChange={onSkipChange}
-        />
-      </Panel>
-    </Columns>
-  )
-}
-
-function ImageBrowseResults({
-  isLoading,
-  isError,
-  offline,
-  errorMessage,
-  onRetry,
-  result,
-  repo,
-  repoKind,
-  hasQuery,
-  skip,
-  onSkipChange,
-}: {
-  isLoading: boolean
-  isError: boolean
-  /** The listing failed because the repository is offline (503). */
-  offline: boolean
-  errorMessage?: string
-  onRetry: () => void
-  result: ImagesResult | undefined
-  repo: string
-  repoKind: string | undefined
-  hasQuery: boolean
-  skip: number
-  onSkipChange: (next: number) => void
-}) {
-  if (isError && offline) {
-    return <RepositoryOfflineState onRetry={onRetry} />
-  }
-
-  if (isError) {
-    return (
-      <ErrorState
-        title="Could not load images"
-        message={errorMessage}
-        onRetry={onRetry}
-      />
-    )
-  }
-
-  if (isLoading) {
-    return <Skeleton variant="table" label="Loading images…" />
-  }
-
-  const total = result?.total ?? 0
-  const items = result?.items ?? []
-
-  if (items.length === 0 && total > 0 && skip > 0) {
-    return <PastLastPage noun="images" total={total} />
-  }
-
-  if (items.length === 0) {
-    return (
-      <EmptyState title="No images found" icon="Layers" bordered={false}>
-        {hasQuery
-          ? 'Try a different search term.'
-          : 'This repository does not contain any images yet.'}
-      </EmptyState>
-    )
-  }
-
-  return (
-    <>
-      <Table caption="Images">
-        <TableHead>
-          <TableHeader>Image</TableHeader>
-          <TableHeader align="right" width="90px">
-            Tags
-          </TableHeader>
-          <TableHeader align="right" width="110px">
-            Manifests
-          </TableHeader>
-          {/* A proxy's images carry their cache time, not a push (#248).
-              A group's merge its members' and name none of them, so its
-              column says both (#562). */}
-          {repoKind === 'proxy' ? (
-            <TableHeader
-              width="170px"
-              hint="When Forge last cached a manifest of the image from the upstream"
-            >
-              Last cached
-            </TableHeader>
-          ) : repoKind === 'group' ? (
-            <TableHeader
-              width="170px"
-              hint="When a manifest of the image was last pushed to a hosted member, or cached from the upstream by a proxy member"
-            >
-              Last pushed / cached
-            </TableHeader>
-          ) : (
-            <TableHeader width="170px">Last pushed</TableHeader>
-          )}
-        </TableHead>
-        <TableBody>
-          {items.map((item) => (
-            <ImageRow key={item.image} repo={repo} item={item} />
-          ))}
-        </TableBody>
-      </Table>
-      <Paginator skip={skip} take={PAGE_SIZE} total={total} onSkipChange={onSkipChange} />
-    </>
-  )
-}
-
-function ImageRow({ repo, item }: { repo: string; item: ImageItem }) {
-  return (
-    <TableRow>
-      <TableCell lead>
-        <Link
-          to="/images/$repo/$"
-          params={{ repo, _splat: item.image }}
-          className="fg-link-strong"
-        >
-          <Icon name="Layers" size={16} />
-          <span>{item.image}</span>
-        </Link>
-      </TableCell>
-      <TableCell align="right">{item.tag_count}</TableCell>
-      <TableCell align="right">{item.manifest_count}</TableCell>
-      <TableCell nowrap>
-        <span title={item.last_pushed_at}>{formatDateTime(item.last_pushed_at)}</span>
-      </TableCell>
-    </TableRow>
-  )
-}
-
-/** The empty state of a `skip` past the last page, with a way back. */
-function PastLastPage({ noun, total }: { noun: string; total: number }) {
-  return (
-    <EmptyState title={`No ${noun} on this page`} bordered={false}>
-      There are {total} {total === 1 ? 'result' : 'results'}, all on earlier
-      pages.{' '}
-      <Link
-        from={Route.fullPath}
-        to="."
-        search={(prev) => ({ ...prev, skip: undefined })}
-        className="fg-link"
-      >
-        Back to page 1
-      </Link>
-    </EmptyState>
+    <PackageConnect
+      format={info.format}
+      repo={info.name}
+      url={info.url}
+      kind={info.kind}
+      options={info.options}
+      canPush={canPush}
+    />
   )
 }

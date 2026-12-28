@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT count(*) AS \"count!\" FROM raw_file\n        WHERE repository_id = $1 AND ($2 = '' OR strpos(lower(path), $2) > 0)\n          AND right(path, length($3)) = $3\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "5e136132d049a2f020bc37da1019877dc9fafbc5a78fb155c6ac49dc26712878"
+}

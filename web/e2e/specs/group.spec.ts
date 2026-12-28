@@ -95,7 +95,12 @@ test('a group resolves the highest-priority member for an overlapping id+version
   //    highest-priority member, so its distinct dependency is what shows.
   await page.goto(`/packages/${group}/sample.lib`)
   await expect(page.getByRole('heading', { name: /Sample\.Lib/ })).toBeVisible()
-  await expect(page.getByText('1.2.3').first()).toBeVisible()
+  // (Published as 1.02.3, which the page shows; 1.2.3 normalized.)
+  await expect(
+    page.getByRole('table', { name: 'Versions of Sample.Lib' }).getByRole('button', {
+      name: '1.02.3',
+    }),
+  ).toBeVisible()
   // Winner's dependency is present; the loser's is not.
   await expect(page.getByText(/WinnerMarker\.Dependency/).first()).toBeVisible()
   await expect(page.getByText(/Newtonsoft\.Json/)).toHaveCount(0)

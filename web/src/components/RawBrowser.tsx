@@ -1,4 +1,4 @@
-import { Fragment, useId, useRef, useState } from 'react'
+import { Fragment, useId, useRef, useState, type ReactNode } from 'react'
 
 import { encodeRawPath, rawFileUrl, type RawEntry } from '~/api/raw'
 import { useRawDelete, useRawListing, useRawUpload } from '~/queries/useRawListing'
@@ -51,6 +51,7 @@ export function RawBrowser({
   path,
   after,
   isAdmin,
+  connect,
   onNavigate,
 }: {
   repo: string
@@ -60,6 +61,8 @@ export function RawBrowser({
   path: string
   after?: string
   isAdmin: boolean
+  /** Opens the connection commands: the way to the first file. */
+  connect?: ReactNode
   onNavigate: (path: string, after?: string) => void
 }) {
   const listing = useRawListing(repo, path, after)
@@ -75,23 +78,21 @@ export function RawBrowser({
   return (
     <Columns
       aside={
-        <>
-          {selected && (
-            <FileDetails
-              repo={repo}
-              base={base}
-              entry={selected}
-              canDelete={hosted}
-              onDeleted={() => setSelected(null)}
-            />
-          )}
-          <RawConnect base={base} path={path} canUpload={hosted} />
-        </>
+        selected && (
+          <FileDetails
+            repo={repo}
+            base={base}
+            kind={kind}
+            entry={selected}
+            canDelete={hosted}
+            onDeleted={() => setSelected(null)}
+          />
+        )
       }
-      asideLabel="File and commands"
+      asideLabel="Selected file"
     >
       <Panel
-        title="Files"
+        title={kind === 'proxy' ? 'Cached files' : 'Files'}
         flush
         actions={
           isAdmin &&
@@ -111,6 +112,8 @@ export function RawBrowser({
         </Toolbar>
         <Listing
           repo={repo}
+          kind={kind}
+          connect={connect}
           path={path}
           after={after}
           listing={listing}
@@ -184,6 +187,8 @@ function PathCrumbs({
 
 function Listing({
   repo,
+  kind,
+  connect,
   path,
   after,
   listing,
@@ -192,6 +197,8 @@ function Listing({
   onOpen,
 }: {
   repo: string
+  kind: string
+  connect?: ReactNode
   path: string
   after?: string
   listing: ReturnType<typeof useRawListing>
@@ -203,14 +210,11 @@ function Listing({
     return <RepositoryOfflineState onRetry={() => void listing.refetch()} />
   }
   if (listing.isError && listing.error?.status === 404) {
+    if (path === '') return <NoFiles kind={kind} connect={connect} />
     return (
-      <EmptyState
-        title={path === '' ? 'No files' : 'No such directory'}
-        icon="Folder"
-        bordered={false}
-      >
-        {path === ''
-          ? 'This repository does not contain any files yet.'
+      <EmptyState title="No such directory" icon="Folder" bordered={false}>
+        {kind === 'proxy'
+          ? 'Nothing under this directory is cached (any more). The upstream may have it.'
           : 'Nothing is stored under this directory (any more).'}
       </EmptyState>
     )
@@ -228,22 +232,16 @@ function Listing({
     return <Skeleton variant="table" label="Loading files…" />
   }
   const entries = listing.data.entries
-  if (entries.length === 0 && !after) {
-    return (
-      <EmptyState title="No files" icon="Folder" bordered={false}>
-        This repository does not contain any files yet.
-      </EmptyState>
-    )
-  }
+  if (entries.length === 0 && !after) return <NoFiles kind={kind} connect={connect} />
   return (
     <>
-      <Table caption={`Contents of ${repo}/${path}`}>
+      <Table caption={`Contents of ${repo}/${path}`} stack>
         <TableHead>
           <TableHeader>Name</TableHeader>
           <TableHeader align="right" width="110px">
             Size
           </TableHeader>
-          <TableHeader width="170px">Last modified</TableHeader>
+          <TableHeader width="190px">{modifiedLabel(kind)}</TableHeader>
         </TableHead>
         <TableBody>
           {path !== '' && (
@@ -279,10 +277,10 @@ function Listing({
                     <span className="truncate">{entry.name}</span>
                   </button>
                 </TableCell>
-                <TableCell align="right" nowrap>
+                <TableCell align="right" nowrap label="Size">
                   {formatBytes(entry.size)}
                 </TableCell>
-                <TableCell nowrap>
+                <TableCell nowrap label={modifiedLabel(kind)}>
                   <span title={entry.last_modified}>{formatDateTime(entry.last_modified)}</span>
                 </TableCell>
               </TableRow>
@@ -314,6 +312,29 @@ function Listing({
   )
 }
 
+/** What a file's time is: a proxy's that it was cached, not changed upstream. */
+function modifiedLabel(kind: string): string {
+  return kind === 'proxy' ? 'Cached' : kind === 'group' ? 'Modified / cached' : 'Last modified'
+}
+
+/** A repository without files: why, by its kind, and the way to the first. */
+function NoFiles({ kind, connect }: { kind: string; connect?: ReactNode }) {
+  return (
+    <EmptyState
+      title={kind === 'proxy' ? 'Nothing cached yet' : 'No files yet'}
+      icon="Folder"
+      bordered={false}
+      action={connect}
+    >
+      {kind === 'proxy'
+        ? 'This proxy fetches a file from its upstream when a client first downloads it, and lists it here from then on.'
+        : kind === 'group'
+          ? 'None of the members you may read holds a file. A proxy member lists one once a client has downloaded it.'
+          : 'Nothing has been uploaded to this repository.'}
+    </EmptyState>
+  )
+}
+
 /** An entry's name as a button that fills its cell, styled as the row's link. */
 const ROW_BUTTON =
   'fg-link-strong w-full cursor-pointer border-0 bg-transparent p-0 text-left font-[inherit]'
@@ -322,12 +343,14 @@ const ROW_BUTTON =
 function FileDetails({
   repo,
   base,
+  kind,
   entry,
   canDelete,
   onDeleted,
 }: {
   repo: string
   base: string
+  kind: string
   entry: RawEntry
   canDelete: boolean
   onDeleted: () => void
@@ -353,7 +376,7 @@ function FileDetails({
         items={[
           { term: 'Size', value: formatBytes(entry.size) },
           { term: 'Type', value: entry.content_type, mono: true },
-          { term: 'Last modified', value: formatDateTime(entry.last_modified) },
+          { term: modifiedLabel(kind), value: formatDateTime(entry.last_modified) },
           {
             term: 'SHA-256',
             mono: true,
@@ -548,7 +571,7 @@ function DirectoryDelete({
 }
 
 /** The `curl` commands for this directory. */
-function RawConnect({
+export function RawConnect({
   base,
   path,
   canUpload,

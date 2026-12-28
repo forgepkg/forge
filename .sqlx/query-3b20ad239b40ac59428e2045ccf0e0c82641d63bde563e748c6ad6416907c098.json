@@ -1,0 +1,43 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT c.stored_versions AS \"stored_versions!\", c.stored_at AS \"stored_at?\",\n               l.listed_at AS \"listed_at?\"\n        FROM unnest($1::bigint[], $2::text[]) WITH ORDINALITY AS k(repository_id, name, ord)\n        CROSS JOIN LATERAL (\n            SELECT count(*) AS stored_versions, max(c.created_at) AS stored_at\n            FROM component c\n            WHERE c.repository_id = k.repository_id AND c.name = k.name\n        ) c\n        LEFT JOIN proxy_package_listing l\n          ON l.repository_id = k.repository_id AND l.name = k.name\n        ORDER BY k.ord\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "stored_versions!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "stored_at?",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "listed_at?",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "proxy_package_listing",
+            "name": "listed_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8Array",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      false
+    ]
+  },
+  "hash": "3b20ad239b40ac59428e2045ccf0e0c82641d63bde563e748c6ad6416907c098"
+}

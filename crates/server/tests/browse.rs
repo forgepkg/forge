@@ -1747,10 +1747,20 @@ async fn a_group_page_has_the_sizes_and_dates_of_its_members() {
     let (_, through_proxy) = admin_send(&srv, reqwest::Method::GET, &page(&proxy)).await;
     let (_, through_hosted) = admin_send(&srv, reqwest::Method::GET, &page(&hosted)).await;
     // Listed only; downloaded; pushed: each as its member shows it.
-    assert_eq!(through_group["versions"][0], through_proxy["versions"][0]);
+    // The group's says which member that is, too.
+    let from = |version: &Value, member: &str| {
+        let mut version = version.clone();
+        version["source"] = json!(member);
+        version
+    };
+    let on_proxy = &through_proxy["versions"];
+    assert_eq!(through_group["versions"][0], from(&on_proxy[0], &proxy));
     assert_eq!(through_group["versions"][0]["size"], json!(null));
-    assert_eq!(through_group["versions"][1], through_proxy["versions"][1]);
-    assert_eq!(through_group["versions"][2], through_hosted["versions"][0]);
+    assert_eq!(through_group["versions"][1], from(&on_proxy[1], &proxy));
+    assert_eq!(
+        through_group["versions"][2],
+        from(&through_hosted["versions"][0], &hosted)
+    );
     for version in [1, 2] {
         let version = &through_group["versions"][version];
         assert!(version["size"].as_i64().unwrap() > 0, "{version}");
@@ -1797,7 +1807,15 @@ async fn a_group_page_shows_the_versions_its_proxies_hold_back() {
         assert_eq!(version["delay_status"], "delayed_until", "{version}");
         assert!(version["delayed_until"].is_string(), "{version}");
     }
-    assert_eq!(on_group["versions"], on_proxy["versions"]);
+    for (version, own) in on_group["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(on_proxy["versions"].as_array().unwrap())
+    {
+        assert_eq!(version["delayed_until"], own["delayed_until"]);
+        assert_eq!(version["source"], json!(slow));
+    }
 
     // A second member without a delay serves both: they are available.
     create_proxy(&srv, &open, &upstream).await;
@@ -1824,4 +1842,184 @@ async fn a_group_page_shows_the_versions_its_proxies_hold_back() {
     for version in on_group["versions"].as_array().unwrap() {
         assert_eq!(version["delay_status"], "available", "{version}");
     }
+}
+
+/// `/browse/repos` says what a repository is made of only to those who may
+/// know: a proxy's upstream to administrators, and of a group's members, in
+/// the order they are asked, those the caller may read.
+#[tokio::test]
+async fn browse_repos_names_the_upstream_and_members_a_caller_may_see() {
+    let srv = common::start().await;
+    let upstream = Upstream::start(&[]).await;
+    let suffix = common::unique();
+    let (hosted, proxy) = (format!("rmh{suffix}"), format!("rmp{suffix}"));
+    let group = format!("rmg{suffix}");
+    publish_one(&srv, &hosted, "Member.Lib", "1.0.0", false).await;
+    create_proxy(&srv, &proxy, &upstream).await;
+    create_group(&srv, &group, &[&proxy, &hosted]).await;
+    let entry = |repos: &Value, name: &str| {
+        repos
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == json!(name))
+            .unwrap_or_else(|| panic!("{name} in {repos}"))
+            .clone()
+    };
+
+    let (_, repos) = admin_send(&srv, reqwest::Method::GET, "/browse/repos").await;
+    assert_eq!(
+        entry(&repos, &proxy)["upstream"],
+        json!(format!("{}/index.json", upstream.base))
+    );
+    assert_eq!(entry(&repos, &group)["members"], json!([proxy, hosted]));
+    assert!(entry(&repos, &hosted).get("upstream").is_none());
+    assert!(entry(&repos, &hosted).get("members").is_none());
+
+    let reader = srv.caller().await;
+    srv.grant_role(
+        reader.id,
+        &[
+            (group.as_str(), "read", None),
+            (proxy.as_str(), "read", None),
+        ],
+    )
+    .await;
+    let resp = reader
+        .apply(srv.client().get(format!("{}/browse/repos", srv.base_url)))
+        .send()
+        .await
+        .unwrap();
+    let repos: Value = resp.json().await.unwrap();
+    assert!(entry(&repos, &proxy).get("upstream").is_none(), "{repos}");
+    assert_eq!(entry(&repos, &group)["members"], json!([proxy]));
+    assert!(!repos.to_string().contains(&hosted), "{repos}");
+    assert!(!repos.to_string().contains(&upstream.base), "{repos}");
+}
+
+/// A row of the package list says how much of the package is here and how
+/// fresh it is: of a proxy, how many of the versions the upstream lists
+/// Forge has stored and when the upstream last listed them; through a
+/// group, the same of the member it comes from.
+#[tokio::test]
+async fn a_package_row_says_what_is_stored_and_how_fresh_it_is() {
+    let srv = common::start().await;
+    let (u, p) = srv.admin_basic();
+    let upstream = Upstream::start(&[("Row.Lib", "1.0.0"), ("Row.Lib", "2.0.0")]).await;
+    let suffix = common::unique();
+    let (hosted, proxy) = (format!("rwh{suffix}"), format!("rwp{suffix}"));
+    let group = format!("rwg{suffix}");
+    publish_one(&srv, &hosted, "Own.Lib", "1.0.0", false).await;
+    create_proxy(&srv, &proxy, &upstream).await;
+    create_group(&srv, &group, &[&hosted, &proxy]).await;
+    for file in ["index.json", "2.0.0/row.lib.2.0.0.nupkg"] {
+        let resp = srv
+            .client()
+            .get(format!(
+                "{}/repository/{proxy}/flat/row.lib/{file}",
+                srv.base_url
+            ))
+            .basic_auth(&u, Some(&p))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{file}");
+    }
+
+    let search = |repo: &str| format!("/browse/packages?repo={repo}");
+    let (_, on_proxy) = admin_send(&srv, reqwest::Method::GET, &search(&proxy)).await;
+    let row = &on_proxy["items"][0];
+    assert_eq!(row["versions"], 2, "{row}");
+    assert_eq!(row["stored_versions"], 1, "{row}");
+    assert!(row["stored_at"].is_string(), "{row}");
+    assert!(row["cached_at"].is_string(), "{row}");
+    assert_eq!(on_proxy["upstream_answered_at"], row["cached_at"]);
+    assert!(row.get("source").is_none(), "{row}");
+
+    let (_, on_group) = admin_send(&srv, reqwest::Method::GET, &search(&group)).await;
+    assert!(on_group.get("upstream_answered_at").is_none());
+    let own = &on_group["items"][0];
+    assert_eq!(own["id"], "own.lib");
+    assert_eq!(own["source"], json!(hosted));
+    assert_eq!(own["source_kind"], "hosted");
+    assert_eq!(own["stored_versions"], 1);
+    assert!(own.get("cached_at").is_none(), "{own}");
+    let through = &on_group["items"][1];
+    assert_eq!(through["source"], json!(proxy));
+    for fact in ["versions", "stored_versions", "stored_at", "cached_at"] {
+        assert_eq!(through[fact], row[fact], "{fact}");
+    }
+}
+
+/// The files a proxy of a package format keeps are listed on their own:
+/// the package search finds none in an apt proxy. A caller with a package
+/// selector is told that they are not shown, and one who may not read the
+/// proxy gets nothing.
+#[tokio::test]
+async fn cached_files_lists_what_an_apt_proxy_keeps() {
+    let srv = common::start().await;
+    let (u, p) = srv.admin_basic();
+    let app = Router::new().route(
+        "/pool/{*path}",
+        get(|Path(path): Path<String>| async move { format!("deb {path}") }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let proxy = format!("aptp{}", common::unique());
+    let resp = srv
+        .client()
+        .post(format!("{}/admin/repositories", srv.base_url))
+        .basic_auth(&u, Some(&p))
+        .json(&json!({
+            "name": proxy, "kind": "proxy", "format": "apt", "remote_url": base,
+            "options": {"distribution": "stable"},
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    for file in [
+        "pool/main/h/hello/hello_1.0_amd64.deb",
+        "pool/main/t/tree/tree_2.0_all.deb",
+    ] {
+        let resp = srv
+            .client()
+            .get(format!("{}/repository/{proxy}/{file}", srv.base_url))
+            .basic_auth(&u, Some(&p))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{file}");
+    }
+
+    let list = format!("/browse/cached-files?repo={proxy}&suffix=.deb");
+    let (status, body) = admin_send(&srv, reqwest::Method::GET, &list).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["total"], 2, "{body}");
+    assert_eq!(
+        body["items"][0]["path"],
+        "pool/main/h/hello/hello_1.0_amd64.deb"
+    );
+    assert!(body["items"][0]["cached_at"].is_string(), "{body}");
+    let (_, body) = admin_send(&srv, reqwest::Method::GET, &format!("{list}&q=TREE")).await;
+    assert_eq!(body["total"], 1, "{body}");
+    let (_, body) = admin_send(&srv, reqwest::Method::GET, &format!("{list}&skip=1&take=1")).await;
+    assert_eq!(body["total"], 2, "{body}");
+    assert_eq!(body["items"].as_array().unwrap().len(), 1, "{body}");
+
+    let selector = srv.create_selector(&["hello*"]).await;
+    let limited = srv.caller().await;
+    srv.grant_role(limited.id, &[(proxy.as_str(), "read", Some(selector))])
+        .await;
+    let ask = |caller: &common::Caller| {
+        caller
+            .apply(srv.client().get(format!("{}{list}", srv.base_url)))
+            .send()
+    };
+    let body: Value = ask(&limited).await.unwrap().json().await.unwrap();
+    assert_eq!(body["restricted"], true, "{body}");
+    assert_eq!(body["items"], json!([]));
+    let stranger = srv.caller().await;
+    assert_eq!(ask(&stranger).await.unwrap().status(), 403);
 }

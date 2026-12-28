@@ -225,7 +225,8 @@ describe('PackageDetail', () => {
     const router = await renderDetail('/packages/internal/newtonsoft.json', client)
     const table = await screen.findByRole('table', { name: 'Versions of Newtonsoft.Json' })
     expect(within(table).getAllByRole('button', { name: 'Delete' })).toHaveLength(2)
-    await user.click(within(table).getAllByRole('button', { name: 'Delete' })[0])
+    // The older version is listed second, newest first.
+    await user.click(within(table).getAllByRole('button', { name: 'Delete' })[1])
     const dialog = screen.getByRole('dialog')
     expect(dialog).toHaveTextContent('internal')
     expect(dialog).toHaveTextContent('Newtonsoft.Json')
@@ -236,7 +237,8 @@ describe('PackageDetail', () => {
     await user.click(within(dialog).getByRole('button', { name: 'Cancel' }))
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
     expect(deleteVersion).not.toHaveBeenCalled()
-    await user.click(within(table).getAllByRole('button', { name: 'Delete' })[0])
+    // The older version is listed second, newest first.
+    await user.click(within(table).getAllByRole('button', { name: 'Delete' })[1])
     await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete version' }))
     await waitFor(() => expect(within(table).queryByText('13.0.3+build.1')).not.toBeInTheDocument())
     expect(deleteVersion).toHaveBeenCalledTimes(1)
@@ -397,9 +399,9 @@ describe('PackageDetail', () => {
     expect(betaRow).not.toBeNull()
     expect(within(betaRow as HTMLElement).getByText(/delayed/)).toBeInTheDocument()
 
-    // The available version shows the available badge, not delayed.
+    // The version past the delay is no news where no delay applies.
     const stableRow = within(table).getByText('13.0.3').closest('tr') as HTMLElement
-    expect(within(stableRow).getByText('available')).toBeInTheDocument()
+    expect(within(stableRow).queryByText(/delayed|available/)).toBeNull()
   })
 
   it('releases a delayed proxy version early, with a reason, for an administrator', async () => {
@@ -625,10 +627,75 @@ describe('PackageDetail', () => {
 
     await renderDetail('/packages/proxy/newtonsoft.json')
 
-    expect(await screen.findByText(/their dependencies are unknown/)).toBeInTheDocument()
+    expect(await screen.findByText('Dependencies unknown')).toBeInTheDocument()
     expect(
       screen.getByText('Forge has cached no README of the latest version.'),
     ).toBeInTheDocument()
+  })
+
+  it('lists thousands of versions newest first, a page at a time, and filters them', async () => {
+    const versions = Array.from({ length: 3000 }, (_, i) => ({
+      ...proxyDetail.versions[0]!,
+      version: `1.0.${i}`,
+      version_original: `1.0.${i}`,
+      delay_status: 'available' as const,
+      published_at: i === 7 ? '2026-10-21T10:58:44Z' : null,
+      size: i === 7 ? 2048 : null,
+    }))
+    mockApi(() => jsonResponse({ ...proxyDetail, versions }))
+    const user = userEvent.setup()
+
+    await renderDetail('/packages/proxy/newtonsoft.json')
+
+    const table = await screen.findByRole('table', { name: 'Versions of Newtonsoft.Json' })
+    const shown = () =>
+      within(screen.getByRole('table', { name: 'Versions of Newtonsoft.Json' }))
+        .getAllByRole('row')
+        .slice(1)
+        .map((row) => row.querySelector('td')!.textContent)
+    expect(shown()).toHaveLength(25)
+    expect(shown()[0]).toBe('1.0.2999')
+    expect(within(table).getAllByText('not cached')).toHaveLength(25)
+
+    await user.click(screen.getByRole('button', { name: 'Next page' }))
+    expect(shown()[0]).toBe('1.0.2974')
+
+    await user.click(screen.getByRole('checkbox', { name: 'Only versions stored in Forge' }))
+    expect(shown()).toEqual(['1.0.7'])
+    await user.type(screen.getByLabelText('Filter versions'), '2999')
+    expect(screen.getByText('No versions found')).toBeInTheDocument()
+  })
+
+  it('shows the install command and dependencies of the version picked, in the URL', async () => {
+    mockApi(
+      () =>
+        jsonResponse({
+          ...proxyDetail,
+          dependency_groups_by_version: {
+            '13.0.3': [
+              { target_framework: 'net8.0', dependencies: [{ id: 'Old.Dep', range: '1.0.0' }] },
+            ],
+          },
+        }),
+      { repos: [{ name: 'proxy', format: 'nuget', kind: 'proxy' }] },
+    )
+    const user = userEvent.setup()
+
+    const router = await renderDetail('/packages/proxy/newtonsoft.json')
+
+    expect(await screen.findByRole('link', { name: 'Old.Dep' })).toBeInTheDocument()
+    const table = screen.getByRole('table', { name: 'Versions of Newtonsoft.Json' })
+    const beta = within(table)
+      .getAllByRole('button')
+      .find((b) => b.textContent === '14.0.0-beta')!
+    await user.click(beta)
+    expect(router.state.location.search).toMatchObject({ version: '14.0.0-beta' })
+    expect(beta).toHaveAttribute('aria-pressed', 'true')
+    expect(
+      screen.getByText('dotnet add package Newtonsoft.Json --version 14.0.0-beta'),
+    ).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Old.Dep' })).toBeNull()
+    expect(screen.getByText('Dependencies unknown')).toBeInTheDocument()
   })
 
   it('answers a 404 at once, without retrying', async () => {
