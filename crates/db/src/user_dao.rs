@@ -331,24 +331,30 @@ pub struct AccountDetails {
     pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-/// The [`AccountDetails`] of every account, or of `user_id` alone.
-pub async fn account_details(
-    pool: &PgPool,
-    user_id: Option<i64>,
-) -> sqlx::Result<Vec<AccountDetails>> {
+/// The [`AccountDetails`] of the accounts `user_ids`, in no order. Reads one
+/// entry of `token_user_last_used_idx` per account, however many tokens it
+/// has (#608).
+pub async fn account_details<'e, E>(
+    executor: E,
+    user_ids: &[i64],
+) -> sqlx::Result<Vec<AccountDetails>>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     sqlx::query_as(
         r#"
         SELECT u.id, u.description, r.id AS realm_id, r.name AS realm,
-               GREATEST(u.last_auth_source_at, max(t.last_used_at)) AS last_used_at
+               GREATEST(
+                   u.last_auth_source_at,
+                   (SELECT max(t.last_used_at) FROM token t WHERE t.user_id = u.id)
+               ) AS last_used_at
         FROM app_user u
         LEFT JOIN auth_realm r ON r.id = u.realm_id
-        LEFT JOIN token t ON t.user_id = u.id
-        WHERE $1::bigint IS NULL OR u.id = $1
-        GROUP BY u.id, r.id
+        WHERE u.id = ANY($1)
         "#,
     )
-    .bind(user_id)
-    .fetch_all(pool)
+    .bind(user_ids)
+    .fetch_all(executor)
     .await
 }
 
@@ -356,25 +362,39 @@ pub async fn account_details(
 /// realm named (`app_user.last_auth_source_at`): written only when the last write is
 /// older than `min_age_secs`, so the requests of a busy account do not all
 /// write its row.
+///
+/// Returns how old the recorded time is now, in seconds: 0 when this call
+/// wrote it, more when another instance did less than `min_age_secs` ago.
+/// `None` when it cannot say: no such account, or a concurrent write this
+/// call waited for.
 pub async fn touch_last_authenticated(
     pool: &PgPool,
     user_id: i64,
     min_age_secs: i64,
-) -> sqlx::Result<()> {
-    sqlx::query!(
+) -> sqlx::Result<Option<f64>> {
+    let age = sqlx::query_scalar!(
         r#"
-        UPDATE app_user
-        SET last_auth_source_at = now()
+        WITH written AS (
+            UPDATE app_user
+            SET last_auth_source_at = now()
+            WHERE id = $1
+              AND (last_auth_source_at IS NULL
+                   OR last_auth_source_at < now() - make_interval(secs => $2))
+            RETURNING id
+        )
+        SELECT CASE
+                   WHEN EXISTS (SELECT 1 FROM written) THEN 0
+                   ELSE extract(epoch FROM now() - last_auth_source_at)::float8
+               END AS age_secs
+        FROM app_user
         WHERE id = $1
-          AND (last_auth_source_at IS NULL
-               OR last_auth_source_at < now() - make_interval(secs => $2))
         "#,
         user_id,
         min_age_secs as f64,
     )
-    .execute(pool)
+    .fetch_optional(pool)
     .await?;
-    Ok(())
+    Ok(age.flatten())
 }
 
 /// Find a user by their unique username (compared in canonical form, so

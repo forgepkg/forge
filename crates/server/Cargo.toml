@@ -92,6 +92,8 @@ percent-encoding = "2.3"
 httpdate = "1"
 mime_guess = "2"
 futures-util = { workspace = true }
+# Which accounts' last use needs no write yet (trusted-header realms).
+moka = { workspace = true }
 async-stream = "0.3"
 bytes = "1"
 uuid = { workspace = true }

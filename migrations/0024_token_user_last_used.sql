@@ -1,0 +1,11 @@
+-- ---------------------------------------------------------------------------
+-- When an account's tokens were last used, without reading every token (#608)
+--
+-- The admin views show when each account last authenticated: the latest use
+-- of one of its tokens. No index knew a token's owner, so every
+-- `GET /admin/users` read and grouped the whole token table, where the
+-- tokens of npm logins pile up. This one ends each account's entries with
+-- its latest use, so the list reads one entry per account. It also finds an
+-- account's own tokens.
+-- ---------------------------------------------------------------------------
+CREATE INDEX token_user_last_used_idx ON token (user_id, last_used_at);

@@ -188,7 +188,7 @@ impl UserView {
         let invitation = invitation_dao::get(&state.pool, u.id)
             .await
             .map_err(db_error)?;
-        let details = user_dao::account_details(&state.pool, Some(u.id))
+        let details = user_dao::account_details(&state.pool, &[u.id])
             .await
             .map_err(db_error)?;
         Ok(UserView {
@@ -455,8 +455,9 @@ pub async fn list(State(state): State<AppState>, Query(query): Query<ListUsers>)
         .into_iter()
         .filter(|u| query.kind.is_none_or(|kind| AccountKind::of(u) == kind))
         .collect();
+    let ids: Vec<i64> = users.iter().map(|u| u.id).collect();
     let details: std::collections::HashMap<i64, AccountDetails> =
-        match user_dao::account_details(&state.pool, None).await {
+        match user_dao::account_details(&state.pool, &ids).await {
             Ok(rows) => rows.into_iter().map(|d| (d.id, d)).collect(),
             Err(e) => return db_error(e),
         };

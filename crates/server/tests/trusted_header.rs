@@ -865,15 +865,6 @@ async fn used(srv: &TestServer, id: i64) -> bool {
         .unwrap()
 }
 
-/// Forget the recorded use of account `id`.
-async fn forget_use(srv: &TestServer, id: i64) {
-    sqlx::query("UPDATE app_user SET last_auth_source_at = NULL WHERE id = $1")
-        .bind(id)
-        .execute(&srv.pool)
-        .await
-        .unwrap();
-}
-
 /// "Last used" of the account the headers name moves only when the request
 /// runs as that account (#586): a request with a credential of its own that
 /// its handler reads — npm's Bearer token on a feed, a registry token —
@@ -913,6 +904,15 @@ async fn a_request_with_its_own_credential_is_no_use_of_the_account_the_headers_
     let office_says = |rb: RequestBuilder| realm.named(rb, &office);
     let whoami = format!("{}/repository/{repo}/-/whoami", srv.base_url);
     let v2 = format!("{}/v2/", srv.base_url);
+    // An account whose use is not recorded yet: this instance sends one's
+    // once a minute (#608).
+    let another_office = |what: &'static str| {
+        let (srv, realm) = (&srv, &realm);
+        async move {
+            let name = format!("office-{what}{n}@example.com");
+            (create_account(srv, realm, &name, "roles_only").await, name)
+        }
+    };
     let registry_token = |rb: RequestBuilder| async move {
         let resp = rb.query(&[("service", "test.local")]).send().await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -961,27 +961,53 @@ async fn a_request_with_its_own_credential_is_no_use_of_the_account_the_headers_
     assert!(used(&srv, office_id).await, "the headers on a feed");
     // …on the registry, which challenges it for a token like anyone
     // without a credential of their own…
-    forget_use(&srv, office_id).await;
-    let resp = office_says(srv.client().get(&v2)).send().await.unwrap();
+    let (id, registry_office) = another_office("registry").await;
+    let resp = realm
+        .named(srv.client().get(&v2), &registry_office)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    assert!(used(&srv, office_id).await, "the headers on the registry");
+    assert!(used(&srv, id).await, "the headers on the registry");
     // …and with the registry token the headers alone got, which names
     // nobody: the request still runs as the account the headers name.
-    forget_use(&srv, office_id).await;
-    let anonymous = registry_token(office_says(srv.client().get(&token_url))).await;
-    assert!(
-        used(&srv, office_id).await,
-        "the headers at the token service"
-    );
-    forget_use(&srv, office_id).await;
-    let resp = office_says(srv.client().get(&v2))
+    let (id, token_office) = another_office("token").await;
+    let anonymous = registry_token(realm.named(srv.client().get(&token_url), &token_office)).await;
+    assert!(used(&srv, id).await, "the headers at the token service");
+    let (id, bearer_office) = another_office("bearer").await;
+    let resp = realm
+        .named(srv.client().get(&v2), &bearer_office)
         .bearer_auth(&anonymous)
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(
-        used(&srv, office_id).await,
+        used(&srv, id).await,
         "the headers beside their own registry token"
     );
+}
+
+/// A use this instance recorded within the last minute is not sent to the
+/// database again, not even as an `UPDATE` that changes nothing (#608): with
+/// the recorded time gone, one would write it anew.
+#[tokio::test]
+async fn a_busy_account_asks_the_database_to_record_its_use_once_a_minute() {
+    let srv = proxied().await;
+    let realm = create_realm(&srv, false).await;
+    let office = format!("office{}@example.com", common::unique());
+    let id = create_account(&srv, &realm, &office, "roles_only").await;
+    let request = || me(realm.named(me_request(&srv), &office));
+
+    assert_eq!(request().await.0, StatusCode::OK);
+    assert!(used(&srv, id).await);
+    sqlx::query("UPDATE app_user SET last_auth_source_at = NULL WHERE id = $1")
+        .bind(id)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        assert_eq!(request().await.0, StatusCode::OK);
+    }
+    assert!(!used(&srv, id).await, "a request sent the UPDATE again");
 }

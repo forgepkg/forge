@@ -49,8 +49,8 @@
 //! creates each one with its realm (`"kind": "service"`). The built-in
 //! `anonymous` principal is never one of them. When the realm last
 //! authenticated an account is kept (`app_user.last_auth_source_at`, written
-//! at most once a minute), so the service accounts screen shows when each was
-//! last used.
+//! at most once a minute, and asked for as rarely: [`RecordedUses`]), so the
+//! service accounts screen shows when each was last used.
 //!
 //! ## An ambient credential
 //! The proxy adds the headers to every request of a client it admits,
@@ -61,7 +61,9 @@
 //! a browser labels cross-site is refused before authentication, as for every
 //! credential.
 
+use std::future::Future;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use forge_core::auth::login_throttle::username_for_log;
@@ -88,6 +90,11 @@ const MAX_SECRET_BYTES: usize = 1024;
 /// An account's `last_auth_source_at` is written at most this often
 /// (seconds), so the requests of a busy account do not all write its row.
 const LAST_AUTHENTICATED_INTERVAL_SECS: i64 = 60;
+
+/// Accounts whose last write [`RecordedUses`] remembers at most. One it has
+/// no room for costs a statement per request, which the database's own guard
+/// keeps from writing.
+const MAX_RECORDED_USES: u64 = 10_000;
 
 /// Headers that carry Forge's own credentials or routing: neither may be a
 /// realm's `username_header` or `secret_header`.
@@ -248,19 +255,83 @@ impl TrustedHeaderRealm {
     }
 }
 
+/// The accounts whose `last_auth_source_at` needs no write yet, as far as
+/// this instance knows (#608). Each is remembered until its recorded time is
+/// [`LAST_AUTHENTICATED_INTERVAL_SECS`] old, whichever instance wrote it, so
+/// "Last used" lags no further behind than with a statement per request.
+struct RecordedUses {
+    /// By account id: for how long the recorded time was still fresh when
+    /// the database answered, which is how long the entry lives.
+    fresh: moka::future::Cache<i64, Duration>,
+}
+
+/// An entry of [`RecordedUses`] lives as long as its value says.
+struct WhileFresh;
+
+impl moka::Expiry<i64, Duration> for WhileFresh {
+    fn expire_after_create(&self, _: &i64, fresh: &Duration, _: Instant) -> Option<Duration> {
+        Some(*fresh)
+    }
+
+    /// An expired entry moka has not evicted yet is updated, not created.
+    fn expire_after_update(
+        &self,
+        _: &i64,
+        fresh: &Duration,
+        _: Instant,
+        _: Option<Duration>,
+    ) -> Option<Duration> {
+        Some(*fresh)
+    }
+}
+
+impl RecordedUses {
+    fn new() -> Self {
+        let fresh = moka::future::Cache::builder()
+            .max_capacity(MAX_RECORDED_USES)
+            .expire_after(WhileFresh)
+            .build();
+        Self { fresh }
+    }
+
+    /// Run `write` unless the recorded time of `user_id` is still fresh. It
+    /// answers how old that time is now, in seconds, if it knows
+    /// ([`user_dao::touch_last_authenticated`]). Concurrent calls for one
+    /// account share one `write`; a failed one is not remembered.
+    async fn record<E: Send + Sync + 'static>(
+        &self,
+        user_id: i64,
+        write: impl Future<Output = Result<Option<f64>, E>>,
+    ) -> Result<(), Arc<E>> {
+        let interval = LAST_AUTHENTICATED_INTERVAL_SECS as f64;
+        self.fresh
+            .try_get_with(user_id, async {
+                let age = write.await?.unwrap_or(interval);
+                Ok(Duration::from_secs_f64(interval - age.clamp(0.0, interval)))
+            })
+            .await
+            .map(|_| ())
+    }
+}
+
 /// The trusted-header realms as a [`PrincipalSource`]. The principal
 /// middleware asks it last, and only for a request from a trusted peer that
 /// names this server (see the [module docs](self)).
 pub struct TrustedHeaderSource {
     realms: Arc<RealmAuth>,
     pool: PgPool,
+    recorded_uses: RecordedUses,
 }
 
 impl TrustedHeaderSource {
     /// A source over the realm snapshots of `realms`, looking accounts up in
     /// `pool`.
     pub fn new(realms: Arc<RealmAuth>, pool: PgPool) -> Self {
-        Self { realms, pool }
+        Self {
+            realms,
+            pool,
+            recorded_uses: RecordedUses::new(),
+        }
     }
 
     /// The account `names` names in `realm`, whose secret the request
@@ -389,13 +460,12 @@ impl TrustedHeaders for TrustedHeaderSource {
     async fn record_use(&self, user_id: i64) {
         // Best effort: when the account was last used is for the admin
         // screens, and never fails the request.
-        if let Err(e) = user_dao::touch_last_authenticated(
+        let write = user_dao::touch_last_authenticated(
             &self.pool,
             user_id,
             LAST_AUTHENTICATED_INTERVAL_SECS,
-        )
-        .await
-        {
+        );
+        if let Err(e) = self.recorded_uses.record(user_id, write).await {
             tracing::debug!(error = %e, user_id, "touch_last_authenticated failed");
         }
     }
@@ -494,6 +564,77 @@ mod tests {
         let mut missing = config();
         missing.as_object_mut().unwrap().remove("secret_header");
         assert!(validate_trusted_header_config(&missing).is_err());
+    }
+
+    /// [`RecordedUses::record`] with a write that answers `answer`, and
+    /// whether it was run.
+    async fn written(
+        uses: &RecordedUses,
+        id: i64,
+        answer: Result<Option<f64>, &'static str>,
+    ) -> bool {
+        let mut ran = false;
+        let write = async {
+            ran = true;
+            answer
+        };
+        let result = uses.record(id, write).await;
+        assert_eq!(result.is_err(), ran && answer.is_err());
+        ran
+    }
+
+    #[tokio::test]
+    async fn a_recorded_use_is_not_written_again_while_it_is_fresh() {
+        let uses = RecordedUses::new();
+        assert!(written(&uses, 1, Ok(Some(0.0))).await);
+        assert!(!written(&uses, 1, Ok(Some(0.0))).await);
+        // Of its account alone.
+        assert!(written(&uses, 2, Ok(Some(0.0))).await);
+
+        // A write that failed, or that cannot say, is not remembered.
+        assert!(written(&uses, 3, Err("database down")).await);
+        assert!(written(&uses, 3, Ok(None)).await);
+        assert!(written(&uses, 3, Ok(Some(0.0))).await);
+        assert!(!written(&uses, 3, Ok(Some(0.0))).await);
+    }
+
+    /// A time another instance wrote a while ago is fresh for the rest of
+    /// its minute only, each time anew.
+    #[tokio::test]
+    async fn a_use_another_instance_recorded_is_fresh_for_the_rest_of_its_interval() {
+        let uses = RecordedUses::new();
+        let almost_due = LAST_AUTHENTICATED_INTERVAL_SECS as f64 - 0.3;
+        for _ in 0..2 {
+            assert!(written(&uses, 1, Ok(Some(almost_due))).await);
+            assert!(!written(&uses, 1, Ok(Some(almost_due))).await);
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        assert!(written(&uses, 1, Ok(Some(0.0))).await);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!written(&uses, 1, Ok(Some(0.0))).await);
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_of_an_account_share_one_write() {
+        let uses = RecordedUses::new();
+        let writes = std::sync::atomic::AtomicUsize::new(0);
+        let request = || {
+            uses.record(1, async {
+                writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok::<_, &str>(Some(0.0))
+            })
+        };
+        // The first is dropped half way, as when its client goes away:
+        // another takes the write over.
+        let dropped = tokio::time::timeout(Duration::from_millis(20), request());
+        let (dropped, rest) = tokio::join!(
+            dropped,
+            futures_util::future::join_all((0..20).map(|_| request()))
+        );
+        assert!(dropped.is_err());
+        assert!(rest.iter().all(Result::is_ok));
+        assert_eq!(writes.into_inner(), 2);
     }
 
     #[test]
