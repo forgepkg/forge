@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 
 use forge_core::format::Format;
 use forge_core::net::origins::{named_origins, UpstreamOrigins};
+use forge_core::net::redact::UrlRedactor;
 use forge_core::net::upstream::{Origin, RequestClass, UpstreamAuth, UpstreamError, UpstreamHttp};
 use forge_crypto::{ExposeSecret, PlaintextSecret};
 use forge_format_api::{
@@ -60,7 +61,7 @@ impl Feed {
         password: Option<PlaintextSecret>,
     ) -> Result<Feed, SourceError> {
         let mut feed = Feed {
-            http,
+            http: http.for_import(url),
             format,
             remote: Remote {
                 url: url.to_string(),
@@ -97,6 +98,11 @@ impl Feed {
             }
         }
         Ok(feed)
+    }
+
+    /// How the log shows the feed's URLs.
+    pub fn urls(&self) -> &UrlRedactor {
+        self.http.urls()
     }
 
     /// The `Server` header the service index was served with.

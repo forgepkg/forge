@@ -150,7 +150,7 @@ impl AptSource {
         keys: Option<Keyring>,
     ) -> Self {
         AptSource {
-            http,
+            http: http.for_import(url),
             url: url.trim_end_matches('/').to_string(),
             distribution: distribution.to_string(),
             username,

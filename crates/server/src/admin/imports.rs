@@ -44,6 +44,7 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::Extension;
 use chrono::{DateTime, Utc};
 use forge_core::auth::principal::Principal;
+use forge_core::net::redact::UrlRedactor;
 use forge_core::net::ssrf::validate_url;
 use forge_core::repo::proxy::Credentials;
 use forge_db::import_dao::{self, NewImport, RepositoryImport};
@@ -768,7 +769,7 @@ pub async fn create(
     tracing::info!(
         import = id,
         repository = %repo.name,
-        source = %source,
+        source = %UrlRedactor::of(Some(&source)).url(&source),
         server = server.as_deref(),
         total,
         dry_run = body.dry_run,

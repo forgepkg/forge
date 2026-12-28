@@ -216,7 +216,7 @@ pub(crate) async fn read_limited(response: reqwest::Response, limit: usize) -> I
     let mut stream = response.bytes_stream();
     let mut out = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| upstream_unreachable(&e))?;
+        let chunk = chunk.map_err(|e| upstream_unreachable(&e.without_url()))?;
         if out.len() + chunk.len() > limit {
             return Err(Failure::unavailable("the upstream response is too large"));
         }
@@ -314,7 +314,8 @@ impl Upstream {
     ) -> ImgResult<reqwest::Response> {
         let origin = Origin::of(&self.remote);
         if origin.is_none() || Origin::of(url) != origin {
-            tracing::warn!(%url, remote = %self.remote, "images format named an URL off its upstream; not sent");
+            let url = self.http.urls().url(url);
+            tracing::warn!(%url, remote = %self.http.urls().url(&self.remote), "images format named an URL off its upstream; not sent");
             return Err(Failure::internal(
                 "upstream request",
                 format!("{url} is not on the upstream's origin"),
@@ -546,7 +547,7 @@ impl Registry {
             .await
             .map_err(|e| Failure::internal("proxy credentials", e))?;
         Ok(Upstream {
-            http: self.inner.http.for_repository(&repo.name),
+            http: self.inner.http.for_repository(&repo.name, Some(remote)),
             owner: repo.id.to_string(),
             remote: remote.to_string(),
             creds: creds.map(Arc::new),

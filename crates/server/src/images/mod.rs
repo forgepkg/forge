@@ -359,7 +359,7 @@ pub(crate) fn upstream_body_reader(
     tokio_util::io::StreamReader::new(
         response
             .bytes_stream()
-            .map_err(|e| std::io::Error::other(UpstreamBodyError(e))),
+            .map_err(|e| std::io::Error::other(UpstreamBodyError(e.without_url()))),
     )
 }
 

@@ -64,6 +64,7 @@ reqwest = { workspace = true }
 # proxy metadata guard knows which upstream URLs a proxy will resolve.
 hyper-util = { version = "0.1.21", default-features = false, features = ["client-proxy", "client-proxy-system"] }
 url = { workspace = true }
+percent-encoding = "2.3"
 # Proxy upstream bodies: spooled (memory → temp file) metadata and streamed
 # `.nupkg` downloads into the CAS.
 tempfile = { workspace = true }

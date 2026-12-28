@@ -83,7 +83,7 @@ impl ImportSource {
 
     fn upstream(&self, registry: &Registry) -> Upstream {
         Upstream {
-            http: registry.inner.http.clone(),
+            http: registry.inner.http.for_remote(&self.base),
             owner: self.owner.clone(),
             remote: self.base.clone(),
             creds: self.credentials.clone(),

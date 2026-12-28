@@ -1830,9 +1830,8 @@ impl Ctx<'_> {
             reqwest::header::ACCEPT,
             reqwest::header::HeaderValue::from_static("application/json"),
         );
-        let resp = match self
-            .state
-            .upstream
+        let http = self.state.upstream.for_remote(remote);
+        let resp = match http
             .send_with_body(
                 reqwest::Method::POST,
                 &url,
@@ -1860,10 +1859,10 @@ impl Ctx<'_> {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("application/json")
             .to_string();
-        let config = self.state.upstream.config();
+        let config = http.config();
         let answer = match SpooledBody::read(
             resp,
-            &url,
+            &http.urls().url(&url),
             config.max_metadata_bytes,
             config.spool_memory_bytes,
         )

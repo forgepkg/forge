@@ -163,6 +163,7 @@ use crate::authz::PackageFilter;
 use crate::format::Format;
 use crate::net::budget::Held;
 use crate::net::origins::{named_origins, UpstreamOrigins};
+use crate::net::redact::UrlRedactor;
 use crate::net::upstream::{
     status_is_unavailable, Origin, RequestClass, Revalidated, UpstreamAuth, UpstreamError,
     UpstreamHttp, Validators,
@@ -416,6 +417,8 @@ struct ConversationBudgetInner {
     /// The format and the repository of the conversation, for the log.
     format: String,
     repo: String,
+    /// How the log shows the documents' URLs.
+    urls: UrlRedactor,
 }
 
 /// The bytes one permit of [`ConversationBudgetInner::encoding`] stands for.
@@ -424,7 +427,7 @@ const ENCODING_UNIT_BYTES: u64 = 1024;
 impl ConversationBudget {
     /// The budget of a conversation whose documents are at most
     /// `max_document_bytes` each.
-    fn new(max_document_bytes: u64, format: &str, repo: &str) -> Self {
+    fn new(max_document_bytes: u64, format: &str, repo: &str, urls: UrlRedactor) -> Self {
         let max = u32::try_from(tokio::sync::Semaphore::MAX_PERMITS).unwrap_or(u32::MAX);
         let encoding_units = u32::try_from(max_document_bytes.div_ceil(ENCODING_UNIT_BYTES))
             .unwrap_or(u32::MAX)
@@ -437,6 +440,7 @@ impl ConversationBudget {
             encoding_units,
             format: format.to_string(),
             repo: repo.to_string(),
+            urls,
         }))
     }
 
@@ -498,7 +502,7 @@ impl ConversationBudget {
     /// sent.
     fn over(&self, url: &str) -> FetchFailure {
         if !self.0.exhausted.swap(true, Ordering::Relaxed) {
-            tracing::warn!(format = %self.0.format, repo = %self.0.repo, %url, budget = self.0.bytes, "an upstream conversation's documents exceed its byte budget; the rest are not read");
+            tracing::warn!(format = %self.0.format, repo = %self.0.repo, url = %self.0.urls.url(url), budget = self.0.bytes, "an upstream conversation's documents exceed its byte budget; the rest are not read");
         }
         FetchFailure {
             reason: Self::over_reason(url, self.0.bytes),
@@ -922,6 +926,32 @@ impl ProxyRepo {
         .await
     }
 
+    /// `url`, an upstream's of `repo`, as the log shows it.
+    fn shown(repo: &Repository, url: &str) -> String {
+        UrlRedactor::of(repo.remote_url.as_deref()).url(url)
+    }
+
+    /// [`Self::converse_verbatim`], with the URLs in the reason of a failure,
+    /// which is logged, as the log shows them.
+    async fn converse(
+        &self,
+        repo: &Repository,
+        index: Option<&PersistedIndex>,
+        op: api::UpstreamOp,
+    ) -> Result<(api::UpstreamAnswer, UpstreamOrigins), RepoError> {
+        let urls = UrlRedactor::of(repo.remote_url.as_deref());
+        match self.converse_verbatim(repo, index, op, &urls).await {
+            Ok((api::UpstreamAnswer::Failed(reason), origins)) => {
+                Ok((api::UpstreamAnswer::Failed(urls.text(&reason)), origins))
+            }
+            Ok(answered) => Ok(answered),
+            Err(RepoError::Storage(reason)) => Err(RepoError::Storage(urls.text(&reason))),
+            Err(RepoError::Upstream(reason)) => Err(RepoError::Upstream(urls.text(&reason))),
+            Err(RepoError::BadUpstream(reason)) => Err(RepoError::BadUpstream(urls.text(&reason))),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Run one upstream conversation: ask the format what to fetch for `op`,
     /// fetch it ([`Self::fetch`]), and ask again with everything fetched so
     /// far, until the format answers. `index` is the resolved upstream index
@@ -942,11 +972,12 @@ impl ProxyRepo {
     /// is answered as an upstream failure. Returns the answer with the
     /// origins the conversation could reach at its end, which resolving the
     /// index records.
-    async fn converse(
+    async fn converse_verbatim(
         &self,
         repo: &Repository,
         index: Option<&PersistedIndex>,
         op: api::UpstreamOp,
+        urls: &UrlRedactor,
     ) -> Result<(api::UpstreamAnswer, UpstreamOrigins), RepoError> {
         use futures_util::StreamExt;
         let remote = api::Remote {
@@ -970,6 +1001,7 @@ impl ProxyRepo {
             self.http.config().max_metadata_bytes,
             self.format.id(),
             &repo.name,
+            urls.clone(),
         );
         let mut reserved: Vec<Reserved> = Vec::new();
         // A search's pages and an import's walk of the upstream are
@@ -1001,7 +1033,7 @@ impl ProxyRepo {
                 api::UpstreamStep::Done(api::UpstreamAnswer::Package(url))
                     if !origins.permits(&url) =>
                 {
-                    tracing::warn!(format = %self.format.id(), repo = %repo.name, %url, "the format answered a package URL on an origin neither the remote_url nor a document fetched from the upstream names; not downloaded");
+                    tracing::warn!(format = %self.format.id(), repo = %repo.name, url = %urls.url(&url), "the format answered a package URL on an origin neither the remote_url nor a document fetched from the upstream names; not downloaded");
                     let reason = format!(
                         "upstream package {url}: not downloaded, its origin is neither the \
                              remote_url's nor named by a document fetched from the upstream"
@@ -1011,7 +1043,7 @@ impl ProxyRepo {
                 api::UpstreamStep::Done(api::UpstreamAnswer::File(Some(url)))
                     if !origins.permits(&url) =>
                 {
-                    tracing::warn!(format = %self.format.id(), repo = %repo.name, %url, "the format answered a file URL on an origin neither the remote_url nor a document fetched from the upstream names; not downloaded");
+                    tracing::warn!(format = %self.format.id(), repo = %repo.name, url = %urls.url(&url), "the format answered a file URL on an origin neither the remote_url nor a document fetched from the upstream names; not downloaded");
                     let reason = format!(
                         "upstream file {url}: not downloaded, its origin is neither the \
                              remote_url's nor named by a document fetched from the upstream"
@@ -1021,7 +1053,7 @@ impl ProxyRepo {
                 api::UpstreamStep::Done(api::UpstreamAnswer::Located(location))
                     if !origins.permits(&location.url) =>
                 {
-                    tracing::warn!(format = %self.format.id(), repo = %repo.name, url = %location.url, "the format answered a package URL on an origin neither the remote_url nor a document fetched from the upstream names; not downloaded");
+                    tracing::warn!(format = %self.format.id(), repo = %repo.name, url = %urls.url(&location.url), "the format answered a package URL on an origin neither the remote_url nor a document fetched from the upstream names; not downloaded");
                     let reason = format!(
                         "upstream package {}: not downloaded, its origin is neither the \
                              remote_url's nor named by a document fetched from the upstream",
@@ -1134,7 +1166,7 @@ impl ProxyRepo {
         // bytes again.
         drop((outcome, reserved));
         let Some(mut hold) = budget.hold(size, self.http.config().metadata_timeout).await else {
-            tracing::warn!(format = %self.format.id(), repo = %repo.name, url = %fetch.url, budget = budget.bytes(), "the upstream documents being read hold all of proxy.max_metadata_memory_bytes; not read");
+            tracing::warn!(format = %self.format.id(), repo = %repo.name, url = %Self::shown(repo, &fetch.url), budget = budget.bytes(), "the upstream documents being read hold all of proxy.max_metadata_memory_bytes; not read");
             let reason = format!(
                 "{}: not read, the upstream documents being read hold all of \
                  proxy.max_metadata_memory_bytes ({} bytes)",
@@ -1171,7 +1203,7 @@ impl ProxyRepo {
     /// The outcome of a fetch on an origin the conversation may not reach
     /// ([`Self::converse`]): nothing is sent, and the format is told so.
     fn refuse(&self, repo: &Repository, url: &str) -> api::Fetched {
-        tracing::warn!(format = %self.format.id(), repo = %repo.name, %url, "the format asked for an upstream URL on an origin neither the remote_url nor a document fetched from the upstream names; not sent");
+        tracing::warn!(format = %self.format.id(), repo = %repo.name, url = %Self::shown(repo, url), "the format asked for an upstream URL on an origin neither the remote_url nor a document fetched from the upstream names; not sent");
         api::Fetched::Failed(format!(
             "{url}: not sent, its origin is neither the remote_url's nor named by a document \
              fetched from the upstream"
@@ -1419,7 +1451,7 @@ impl ProxyRepo {
                     && u64::try_from(doc.size).is_ok_and(|size| size <= limit)
             }),
             Err(e) => {
-                tracing::warn!(repo = %repo.name, url = %fetch.url, error = %e, "the stored upstream document could not be looked up; asking the upstream");
+                tracing::warn!(repo = %repo.name, url = %Self::shown(repo, &fetch.url), error = %e, "the stored upstream document could not be looked up; asking the upstream");
                 None
             }
         };
@@ -1472,7 +1504,7 @@ impl ProxyRepo {
                     )
                     .await
                     {
-                        tracing::warn!(repo = %repo.name, url = %fetch.url, error = %e, "the upstream's confirmation of a stored document could not be recorded");
+                        tracing::warn!(repo = %repo.name, url = %Self::shown(repo, &fetch.url), error = %e, "the upstream's confirmation of a stored document could not be recorded");
                     }
                     forge_telemetry::proxy::upstream_document(
                         &repo.name,
@@ -1545,7 +1577,7 @@ impl ProxyRepo {
         let limit = budget.left().min(whole);
         match self
             .http
-            .for_repository(&repo.name)
+            .for_repository(&repo.name, repo.remote_url.as_deref())
             .get_metadata_within(
                 &fetch.url,
                 auth.as_ref(),
@@ -1644,7 +1676,7 @@ impl ProxyRepo {
         let stored = match self.cas.store(bytes, limit).await {
             Ok(stored) => stored,
             Err(e) => {
-                tracing::warn!(repo = %repo.name, url = %fetch.url, error = %e, "an upstream document could not be stored; serving it unstored");
+                tracing::warn!(repo = %repo.name, url = %Self::shown(repo, &fetch.url), error = %e, "an upstream document could not be stored; serving it unstored");
                 return;
             }
         };
@@ -1669,7 +1701,7 @@ impl ProxyRepo {
         }
         .await;
         if let Err(e) = recorded {
-            tracing::warn!(repo = %repo.name, url = %fetch.url, error = %e, "an upstream document could not be recorded; serving it unstored");
+            tracing::warn!(repo = %repo.name, url = %Self::shown(repo, &fetch.url), error = %e, "an upstream document could not be recorded; serving it unstored");
         }
     }
 
@@ -1684,7 +1716,7 @@ impl ProxyRepo {
         }
         .await;
         if let Err(e) = dropped {
-            tracing::warn!(repo = %repo.name, url = %fetch.url, error = %e, "a stored upstream document the upstream no longer serves could not be deleted");
+            tracing::warn!(repo = %repo.name, url = %Self::shown(repo, &fetch.url), error = %e, "a stored upstream document the upstream no longer serves could not be deleted");
         }
     }
 
@@ -1990,14 +2022,16 @@ impl ProxyRepo {
                             .any(|key| index.contains_key(*key)) =>
                     {
                         Err(RepoError::Storage(format!(
-                            "upstream {remote_url} resolved to an index that uses a key the \
+                            "upstream {} resolved to an index that uses a key the \
                              host keeps ({})",
+                            Self::shown(repo, remote_url),
                             PersistedIndex::HOST_KEYS.join(", ")
                         )))
                     }
                     Ok(JsonValue::Object(index)) => Ok((index, origins)),
                     _ => Err(RepoError::Storage(format!(
-                        "upstream {remote_url} resolved to an index that is not a JSON object"
+                        "upstream {} resolved to an index that is not a JSON object",
+                        Self::shown(repo, remote_url)
                     ))),
                 }
             }
@@ -2557,11 +2591,14 @@ impl ProxyRepo {
             let creds = self.credentials(repo).await?;
             let auth = creds.as_ref().map(Credentials::auth);
             self.http
-                .for_repository(&repo.name)
+                .for_repository(&repo.name, repo.remote_url.as_deref())
                 .get(&url, RequestClass::Download, auth.as_ref())
                 .await
                 .map_err(upstream_err)?
         };
+
+        // Below, the URL is named in errors only.
+        let url = Self::shown(repo, &url);
 
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             // Genuine upstream 404 → negative cache on this exact version row.
@@ -2622,7 +2659,9 @@ impl ProxyRepo {
                 )
                 .await);
         }
-        let body = futures_util::TryStreamExt::map_err(resp.bytes_stream(), std::io::Error::other);
+        let body = futures_util::TryStreamExt::map_err(resp.bytes_stream(), |e| {
+            std::io::Error::other(e.without_url())
+        });
         let reader = tokio_util::io::StreamReader::new(body);
         let staged = match self.cas.stage(reader, max_bytes).await {
             Ok(staged) => {
@@ -4270,7 +4309,7 @@ mod tests {
     /// once or not at all, and come back when the document is let go.
     #[test]
     fn a_conversation_reserves_its_documents_bytes_or_fails() {
-        let budget = ConversationBudget::new(100, "nuget", "proxy");
+        let budget = ConversationBudget::new(100, "nuget", "proxy", UrlRedactor::default());
         assert_eq!(budget.left(), 400);
         let kept = budget.reserve("a", 250).ok().unwrap();
         assert_eq!(budget.left(), 150);
@@ -4287,7 +4326,7 @@ mod tests {
         assert!(budget.exhausted());
         assert!(budget.is_over(&failure));
         assert!(failure.reason.contains("would exceed 400 bytes"));
-        let other = ConversationBudget::new(100, "nuget", "proxy");
+        let other = ConversationBudget::new(100, "nuget", "proxy", UrlRedactor::default());
         assert!(!other.is_over(&failure), "another conversation's failure");
 
         drop(fits);
@@ -4301,7 +4340,7 @@ mod tests {
     /// has its bytes reserved, and waits for nothing else.
     #[tokio::test]
     async fn a_conversation_encodes_one_document_of_the_limit_at_a_time() {
-        let budget = ConversationBudget::new(64 * 1024, "nuget", "proxy");
+        let budget = ConversationBudget::new(64 * 1024, "nuget", "proxy", UrlRedactor::default());
         let first = budget.reserve_to_encode("a", 40 * 1024).await.ok().unwrap();
         // A small one beside it, not a second large one.
         let small = budget.reserve_to_encode("b", 24 * 1024).await.ok().unwrap();

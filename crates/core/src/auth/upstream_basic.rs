@@ -88,6 +88,7 @@ use super::local_password::{LimiterSaturated, PasswordHashLimiter};
 use super::provider::{
     AuthOutcome, AuthProvider, AuthSource, CapturedPasswordHash, PasswordCredential, ProvenIdentity,
 };
+use crate::net::redact::UrlRedactor;
 
 /// The stable provider id (matches the config chain spelling + the
 /// `app_user.auth_source` value).
@@ -299,7 +300,7 @@ impl UpstreamBasicProvider {
             Err(e) => {
                 // Network error / timeout / SSRF-guard refusal / redirect-cap.
                 // Never echo credentials; reqwest errors do not carry the header.
-                tracing::warn!(error = %e, "upstream-basic: forward request failed (fail-closed)");
+                tracing::warn!(error = %UrlRedactor::default().text(&e.to_string()), "upstream-basic: forward request failed (fail-closed)");
                 return ForwardResult {
                     verdict: UpstreamVerdict::Unavailable,
                     groups: Vec::new(),
@@ -314,13 +315,17 @@ impl UpstreamBasicProvider {
         // it points at (typically an SSO login form answering 200) says
         // nothing about the credential. Fail closed.
         if resp.status().is_redirection() {
+            // Its query may hold a login's state: not logged.
+            let location = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|location| resp.url().join(location).ok())
+                .map(|location| UrlRedactor::default().parsed(&location))
+                .unwrap_or_default();
             tracing::warn!(
                 status,
-                location = resp
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or(""),
+                %location,
                 "upstream-basic: upstream answered with a redirect (not followed; treated as unavailable)"
             );
             return ForwardResult {

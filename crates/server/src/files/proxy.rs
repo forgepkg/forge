@@ -185,7 +185,7 @@ impl Files<'_> {
         }
         self.state
             .upstream
-            .for_repository(&repo.name)
+            .for_repository(&repo.name, repo.remote_url.as_deref())
             .send(
                 reqwest::Method::GET,
                 url,
@@ -219,7 +219,9 @@ impl Files<'_> {
         let etag = header_text(&headers, ETAG);
         let last_modified = header_text(&headers, LAST_MODIFIED);
         let declared = header_text(&headers, CONTENT_TYPE);
-        let body = response.bytes_stream().map_err(std::io::Error::other);
+        let body = response
+            .bytes_stream()
+            .map_err(|e| std::io::Error::other(e.without_url()));
         let ingested = ingest(self, body, limit).await.map_err(|e| match e {
             FileError::TooLarge(limit) => FileError::BadGateway(format!(
                 "the upstream file is larger than proxy.max_package_bytes ({limit} bytes)"

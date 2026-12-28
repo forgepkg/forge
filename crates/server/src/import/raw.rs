@@ -203,7 +203,7 @@ impl RawSource {
         password: Option<PlaintextSecret>,
     ) -> Self {
         RawSource {
-            http,
+            http: http.for_import(url),
             url: url.trim_end_matches('/').to_string(),
             username,
             password,

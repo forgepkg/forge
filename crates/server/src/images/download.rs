@@ -428,7 +428,7 @@ impl Registry {
         };
         let mut body = response.bytes_stream();
         while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(|e| upstream_unreachable(&e))?;
+            let chunk = chunk.map_err(|e| upstream_unreachable(&e.without_url()))?;
             stage.write(&chunk).await.map_err(staging)?;
             progress.send_replace(Progress::Staging {
                 written: stage.written(),
