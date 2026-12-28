@@ -13,6 +13,8 @@ import { clearSession, setSession } from '~/lib/auth'
 import type { Me } from '~/api/me'
 import type { RealmView } from '~/api/realms'
 import type { RoleView } from '~/api/rbac'
+import { user } from '~/test/fakeRbacApi'
+import type { UserView } from '~/api/users'
 import { routeTree } from '~/routeTree.gen'
 import { searchOptions } from '~/lib/search'
 
@@ -21,7 +23,8 @@ import { searchOptions } from '~/lib/search'
  * query hooks so the admin guard, routing, and mutations are exercised:
  *  - the list renders realms in priority order with kind badges and hides the
  *    delete affordance for the built-in local realm; a delete is confirmed in
- *    a dialog;
+ *    a dialog, which says how many accounts the realm has and what becomes of
+ *    them;
  *  - reordering PUTs the **full** new id order to /admin/realms/order;
  *  - the enabled switch PATCHes the realm; disabling a realm people sign in
  *    with (local, OIDC, credential forwarding) asks first in a dialog, and a
@@ -132,6 +135,8 @@ interface ApiHandlers {
   onConvert?: (id: number) => Response
   /** `GET /admin/roles`; absent → 404 (the rule's role is typed instead). */
   roles?: RoleView[]
+  /** `GET /admin/users`; absent → 404. */
+  users?: UserView[]
 }
 
 /** Route the mock by method + pathname against the realms admin API. */
@@ -185,6 +190,10 @@ function mockApi(h: ApiHandlers) {
             h.onDelete ? h.onDelete(id) : new Response(null, { status: 204 }),
           )
         }
+      }
+
+      if (path.endsWith('/admin/users') && method === 'GET' && h.users) {
+        return Promise.resolve(json(h.users))
       }
 
       if (path.endsWith('/admin/roles') && method === 'GET' && h.roles) {
@@ -525,6 +534,47 @@ describe('admin realms list', () => {
     )
 
     await waitFor(() => expect(deleted).toBe(3))
+  })
+
+  it('delete says how many accounts a realm has and what becomes of them', async () => {
+    mockApi({
+      realms: [
+        ...threeRealms,
+        realm({ id: 9, kind: 'trusted_header', name: 'proxy', priority: 4 }),
+        realm({ id: 10, kind: 'trusted_header', name: 'unused', priority: 5 }),
+      ],
+      users: [
+        user({ id: 2, username: 'alice', auth_source: 'trusted-header', realm: 'proxy' }),
+        user({ id: 3, username: 'bob', auth_source: 'trusted-header', realm: 'proxy' }),
+        user({ id: 4, username: 'lan', kind: 'service', auth_source: 'service', realm: 'proxy' }),
+        user({ id: 5, username: 'carol', auth_source: 'upstream-basic', realm: 'legacy-auth' }),
+        user({ id: 6, username: 'dave', auth_source: 'trusted-header', realm: null }),
+      ],
+    })
+    const u = userEvent.setup()
+    await renderAt('/manage/realms')
+    const ask = async (name: string) => {
+      const row = (await screen.findByText(name)).closest('tr')!
+      await u.click(within(row).getByRole('button', { name: 'Delete' }))
+      return screen.getByRole('dialog', { name: `Delete ${name}?` })
+    }
+    const cancel = () => u.click(screen.getByRole('button', { name: 'Cancel' }))
+
+    const proxy = await ask('proxy')
+    expect(await within(proxy).findByText(/2 users and 1 service account\./)).toBeInTheDocument()
+    expect(proxy).toHaveTextContent(/kept, with their roles, grants and tokens/)
+    expect(proxy).toHaveTextContent(/move each one to it on the account’s page/)
+    await cancel()
+
+    expect(await ask('unused')).toHaveTextContent('No account belongs to it.')
+    await cancel()
+
+    const forwarding = await ask('legacy-auth')
+    expect(forwarding).toHaveTextContent(/Accounts of this realm: 1 user\./)
+    expect(forwarding).toHaveTextContent(/can no longer sign in with their upstream password/)
+    await cancel()
+
+    expect(await ask('corp-sso')).not.toHaveTextContent(/account/i)
   })
 })
 

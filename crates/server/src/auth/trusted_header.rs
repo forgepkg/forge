@@ -50,7 +50,9 @@
 //! `anonymous` principal is never one of them. When the realm last
 //! authenticated an account is kept (`app_user.last_auth_source_at`, written
 //! at most once a minute), so the service accounts screen shows when each was
-//! last used.
+//! last used. Deleting the realm orphans its accounts: no realm names them,
+//! one created again with the same headers included, until an administrator
+//! moves each to it (`PATCH /admin/users/{id}` with `realm`, #611).
 //!
 //! ## An ambient credential
 //! The proxy adds the headers to every request of a client it admits,

@@ -14,6 +14,8 @@ import {
   useReorderRealms,
   useUpdateRealm,
 } from '~/queries/useRealms'
+import { isServiceAccount } from '~/api/users'
+import { useUsers } from '~/queries/useUsers'
 import { ErrorState } from '~/components/ErrorState'
 import { EmptyState } from '~/components/EmptyState'
 import { disableRealmWarning, REALM_KINDS } from '~/components/RealmForm'
@@ -46,7 +48,8 @@ export const Route = createFileRoute('/_app/manage/realms')({
  * Admin authentication-realms screen. Lists realms in priority order
  * (lower = tried/listed first) with up/down reordering (the full new id order
  * is PUT to `/admin/realms/order`), an enable/disable switch, edit links, and
- * delete-with-confirm (a dialog). The built-in `local` realm cannot be
+ * delete-with-confirm (a dialog, which says what becomes of the realm's
+ * accounts). The built-in `local` realm cannot be
  * deleted — only disabled. Disabling a realm people sign in with (local,
  * OIDC, credential forwarding) asks first in a dialog and says whose logins
  * stop. The server refuses (409) a disable or delete that would leave no
@@ -148,7 +151,15 @@ function RealmsList() {
         open={deleting !== undefined}
         onClose={() => setPendingDelete(null)}
         title={`Delete ${deleting?.name}?`}
-        description="Forge stops using it for sign-in and credential checks, and its settings are lost. This cannot be undone."
+        description={
+          <>
+            <p>
+              Forge stops using it for sign-in and credential checks, and its settings are lost.
+              This cannot be undone.
+            </p>
+            {deleting && <DeletedRealmAccounts realm={deleting} />}
+          </>
+        }
         icon="Trash"
         tone="danger"
         confirmLabel={del.isPending ? 'Deleting…' : `Delete ${deleting?.name}`}
@@ -158,6 +169,36 @@ function RealmsList() {
         onConfirm={() => deleting && confirmDelete(deleting.id)}
       />
     </Page>
+  )
+}
+
+/**
+ * What becomes of the accounts of a realm about to be deleted, and how many
+ * it has (left out while the user list loads, or when it cannot be). Only
+ * trusted-header and credential-forwarding realms have accounts of their own.
+ */
+function DeletedRealmAccounts({ realm }: { realm: RealmView }) {
+  const users = useUsers()
+  const trustedHeader = realm.kind === 'trusted_header'
+  if (!trustedHeader && realm.kind !== 'credential_forwarding') return null
+
+  const accounts = users.data?.filter((u) => u.realm === realm.name)
+  if (accounts?.length === 0) return <p className="mt-2">No account belongs to it.</p>
+  const services = accounts?.filter(isServiceAccount).length ?? 0
+  const people = (accounts?.length ?? 0) - services
+  const counts = [
+    people > 0 && `${people} ${people === 1 ? 'user' : 'users'}`,
+    services > 0 && `${services} ${services === 1 ? 'service account' : 'service accounts'}`,
+  ].filter(Boolean)
+  const whose = accounts ? `Accounts of this realm: ${counts.join(' and ')}.` : ''
+
+  return (
+    <p className="mt-2">
+      {whose}{' '}
+      {trustedHeader
+        ? 'Its accounts are kept, with their roles, grants and tokens, but no proxy names them any more. A realm created again with the same name and headers does not take them over: move each one to it on the account’s page.'
+        : 'Its accounts are kept, with their roles, grants and tokens, but can no longer sign in with their upstream password. A realm created again with the same name does not take them over.'}
+    </p>
   )
 }
 

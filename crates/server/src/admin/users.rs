@@ -41,6 +41,10 @@
 //! (`capture_password_hash`) can be switched to a local account with the last
 //! password its upstream accepted: `POST /admin/users/{id}/convert-to-local`.
 //!
+//! Deleting a trusted-header realm leaves its users without one, and no realm
+//! names them, not even one created again with the same headers:
+//! `PATCH /admin/users/{id}` with `realm` moves each to another (#611).
+//!
 //! ## Service accounts (#508)
 //! `"kind": "service"` creates a service account instead: an account for a
 //! machine or a network (a CI pipeline, a build agent, a network the load
@@ -301,8 +305,8 @@ fn is_format_character(c: char) -> bool {
 }
 
 /// The id of the trusted-header realm named `name`, which a service account
-/// may belong to, or the **400** that refuses the name.
-async fn service_account_realm(state: &AppState, name: &str) -> Result<i64, Response> {
+/// or an orphaned user may be given, or the **400** that refuses the name.
+async fn trusted_header_realm(state: &AppState, name: &str) -> Result<i64, Response> {
     match forge_db::auth_realm_dao::find_realm_by_name(&state.pool, name.trim()).await {
         Ok(Some(r)) if r.kind == crate::auth::KIND_TRUSTED_HEADER => Ok(r.id),
         Ok(_) => Err((
@@ -427,7 +431,8 @@ fn parse_email(email: &str) -> Result<String, Response> {
 }
 
 /// Update-user request (`PATCH /admin/users/{id}`). Only the account state is
-/// settable, and a service account's description and realm; unknown fields
+/// settable, a service account's description and realm, and the realm of a
+/// user whose trusted-header realm was deleted; unknown fields
 /// (e.g. an attempted `is_admin`) are rejected rather than silently ignored.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -439,7 +444,8 @@ pub struct UpdateUser {
     #[serde(default, deserialize_with = "double_option")]
     pub description: Option<Option<String>>,
     /// The trusted-header realm a service account belongs to, by name;
-    /// `null` for none (only its tokens authenticate it then).
+    /// `null` for none (only its tokens authenticate it then). For a user
+    /// whose trusted-header realm was deleted, the one it moves to.
     #[serde(default, deserialize_with = "double_option")]
     pub realm: Option<Option<String>>,
 }
@@ -552,7 +558,7 @@ pub async fn create(
                 Err(resp) => return resp,
             };
             let realm_id = match realm {
-                Some(realm) => match service_account_realm(&state, realm).await {
+                Some(realm) => match trusted_header_realm(&state, realm).await {
                     Ok(id) => Some(id),
                     Err(resp) => return resp,
                 },
@@ -935,12 +941,20 @@ pub async fn accept_invitation(
 /// Deactivating the last active administrator is refused (**409**).
 ///
 /// A service account's `description` and `realm` (the trusted-header realm
-/// that names it, or `null` for none) are set here too; a user's are refused
-/// (**409**). A new realm names the account from the next request, and the
-/// one before stops naming it. Every field of a request is applied in one
+/// that names it, or `null` for none) are set here too. A new realm names the
+/// account from the next request, and the one before stops naming it.
+///
+/// A user's are refused (**409**), with one exception: a `realm` moves a user
+/// whose trusted-header realm was deleted to another trusted-header realm
+/// (#611), with its roles, grants and tokens. No realm names such an account
+/// otherwise, not even one created again with the same name and headers. Any
+/// other user's realm is how they sign in.
+///
+/// Every field of a request is applied in one
 /// transaction: all of them, or none.
 pub async fn update(
     State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
     Path(id): Path<i64>,
     Json(body): Json<UpdateUser>,
 ) -> Response {
@@ -948,12 +962,13 @@ pub async fn update(
         return (
             StatusCode::BAD_REQUEST,
             "nothing to update (expected {\"active\": true|false}, or a service account's \
-             description or realm)",
+             description or realm, or the realm of a user whose trusted-header realm was \
+             deleted)",
         )
             .into_response();
     }
     let changes = if body.description.is_some() || body.realm.is_some() {
-        match service_account_changes(&state, id, &body).await {
+        match account_changes(&state, id, &body).await {
             Ok(changes) => Some(changes),
             Err(resp) => return resp,
         }
@@ -965,12 +980,22 @@ pub async fn update(
         Ok(None) => return (StatusCode::NOT_FOUND, "user not found").into_response(),
         Err(resp) => return resp,
     };
-    if changes.is_some() {
-        tracing::info!(
+    match &changes {
+        Some(AccountChanges::Service { .. }) => tracing::info!(
             user_id = user.id,
             username = %user.username,
             "service account updated"
-        );
+        ),
+        Some(AccountChanges::OrphanRealm(realm_id)) => tracing::info!(
+            target: "forge::audit",
+            user_id = user.id,
+            username = %user.username,
+            realm_id,
+            realm = body.realm.as_ref().and_then(Option::as_deref),
+            principal = %principal.audit_label(),
+            "account of a deleted trusted-header realm moved to another realm"
+        ),
+        None => {}
     }
     if body.active == Some(false) {
         if let Err(resp) = revoke_sessions_and_verdicts(&state, &user).await {
@@ -990,71 +1015,98 @@ pub async fn update(
     }
 }
 
-/// The `description` and `realm` a PATCH sets on a service account, each
-/// `None` when the request leaves it as it is.
-struct ServiceAccountChanges {
-    description: Option<Option<String>>,
-    realm_id: Option<Option<i64>>,
+/// What a PATCH sets besides `active`.
+enum AccountChanges {
+    /// A service account's description and realm, each `None` when the
+    /// request leaves it as it is.
+    Service {
+        description: Option<Option<String>>,
+        realm_id: Option<Option<i64>>,
+    },
+    /// The trusted-header realm a user moves to whose own was deleted (#611).
+    OrphanRealm(i64),
 }
 
-/// The `description` and `realm` a PATCH carries for the service account
-/// `id`, checked: **404** for no account, **409** for a user's, **400** for
-/// a description or realm that is refused.
-async fn service_account_changes(
+/// 409 body for a `description` or `realm` the account's kind does not take.
+const NOT_SETTABLE: &str = "only a service account's description and realm are set here, and the \
+                            realm of a user whose trusted-header realm was deleted: any other \
+                            user's realm is how they sign in";
+
+/// The `description` and `realm` a PATCH carries for the account `id`,
+/// checked: **404** for no account, **409** for a user's, except the realm of
+/// an account of a trusted-header realm (whether that realm was deleted is
+/// checked where the account is moved,
+/// [`user_dao::adopt_trusted_header_orphan`]), **400** for a description or
+/// realm that is refused.
+async fn account_changes(
     state: &AppState,
     id: i64,
     body: &UpdateUser,
-) -> Result<ServiceAccountChanges, Response> {
+) -> Result<AccountChanges, Response> {
     let user = match user_dao::find_user_by_id(&state.pool, id).await {
         Ok(Some(u)) => u,
         Ok(None) => return Err((StatusCode::NOT_FOUND, "user not found").into_response()),
         Err(e) => return Err(db_error(e)),
     };
     if !user.is_service_account() {
-        return Err((
-            StatusCode::CONFLICT,
-            "only a service account's description and realm are set here: a user's realm is \
-             how they sign in",
-        )
-            .into_response());
+        return match (&body.description, &body.realm) {
+            (None, Some(Some(realm))) if user.auth_source == "trusted-header" => Ok(
+                AccountChanges::OrphanRealm(trusted_header_realm(state, realm).await?),
+            ),
+            _ => Err((StatusCode::CONFLICT, NOT_SETTABLE).into_response()),
+        };
     }
     let description = match &body.description {
         Some(description) => Some(parse_description(description.as_deref())?),
         None => None,
     };
     let realm_id = match &body.realm {
-        Some(Some(realm)) => Some(Some(service_account_realm(state, realm).await?)),
+        Some(Some(realm)) => Some(Some(trusted_header_realm(state, realm).await?)),
         Some(None) => Some(None),
         None => None,
     };
-    Ok(ServiceAccountChanges {
+    Ok(AccountChanges::Service {
         description,
         realm_id,
     })
 }
 
-/// Apply a PATCH to the account `id` in one transaction: a service
-/// account's `changes`, then `active` under the last-admin guard (only a
-/// deactivation can remove an admin). `Ok(None)` when no such account
-/// exists.
+/// Apply a PATCH to the account `id` in one transaction: its `changes`, then
+/// `active` under the last-admin guard (only a deactivation can remove an
+/// admin). `Ok(None)` when no such account exists; **409** for a move to
+/// another realm of a user whose own still exists.
 async fn apply_update(
     state: &AppState,
     id: i64,
-    changes: Option<&ServiceAccountChanges>,
+    changes: Option<&AccountChanges>,
     active: Option<bool>,
 ) -> Result<Option<AppUser>, Response> {
     let mut tx = forge_db::begin(&state.pool).await.map_err(db_error)?;
-    if let Some(changes) = changes {
-        if let Some(description) = &changes.description {
-            user_dao::set_service_account_description(&mut *tx, id, description.as_deref())
+    match changes {
+        Some(AccountChanges::Service {
+            description,
+            realm_id,
+        }) => {
+            if let Some(description) = description {
+                user_dao::set_service_account_description(&mut *tx, id, description.as_deref())
+                    .await
+                    .map_err(db_error)?;
+            }
+            if let Some(realm_id) = realm_id {
+                user_dao::set_service_account_realm(&mut *tx, id, *realm_id)
+                    .await
+                    .map_err(db_error)?;
+            }
+        }
+        Some(AccountChanges::OrphanRealm(realm_id)) => {
+            let moved = user_dao::adopt_trusted_header_orphan(&mut *tx, id, *realm_id)
                 .await
                 .map_err(db_error)?;
+            if !moved {
+                return Err((StatusCode::CONFLICT, NOT_SETTABLE).into_response());
+            }
         }
-        if let Some(realm_id) = changes.realm_id {
-            user_dao::set_service_account_realm(&mut *tx, id, realm_id)
-                .await
-                .map_err(db_error)?;
-        }
+        None => {}
     }
     let user = match active {
         Some(active) => {

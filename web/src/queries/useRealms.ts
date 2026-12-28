@@ -63,13 +63,17 @@ export function useUpdateRealm(id: number) {
   })
 }
 
-/** Delete a realm; invalidates the list on success. */
+/**
+ * Delete a realm; invalidates the list on success, and the users: the
+ * realm's accounts have none any more.
+ */
 export function useDeleteRealm() {
   const queryClient = useQueryClient()
   return useMutation<void, ApiError, number>({
     mutationFn: (id) => deleteRealm(id),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: realmKeys.all() })
+      void queryClient.invalidateQueries({ queryKey: userKeys.list() })
     },
   })
 }

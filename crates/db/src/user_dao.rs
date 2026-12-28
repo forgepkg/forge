@@ -316,6 +316,47 @@ where
     Ok(res.rows_affected() > 0)
 }
 
+/// Move the user `user_id`, whose trusted-header realm was deleted, to the
+/// trusted-header realm `realm_id`, which names it from then on. The account
+/// keeps its id, roles, grants and tokens.
+///
+/// Only such an orphan (`auth_source = 'trusted-header'`, `realm_orphaned`)
+/// moves: another realm would change who signs in as any other user. The
+/// statement checks it, and that the realm exists, so of two concurrent moves
+/// one wins, and a realm being deleted takes no account. Returns whether the
+/// account was moved.
+pub async fn adopt_trusted_header_orphan<'e, E>(
+    executor: E,
+    user_id: i64,
+    realm_id: i64,
+) -> sqlx::Result<bool>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let res = sqlx::query(
+        r#"
+        WITH realm AS (
+            SELECT id FROM auth_realm
+            WHERE id = $2 AND kind = 'trusted_header'
+            FOR KEY SHARE
+        )
+        UPDATE app_user u
+        SET realm_id = realm.id,
+            realm_orphaned = false,
+            updated_at = now()
+        FROM realm
+        WHERE u.id = $1
+          AND u.auth_source = 'trusted-header'
+          AND u.realm_orphaned
+        "#,
+    )
+    .bind(user_id)
+    .bind(realm_id)
+    .execute(executor)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
 /// What the admin views show of an account besides its [`AppUser`] row.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct AccountDetails {

@@ -14,6 +14,7 @@ import {
   reauthUser,
   revokeInvitation,
   setUserActive,
+  setUserRealm,
   updateServiceAccount,
   userKeys,
   type CreateUser,
@@ -114,6 +115,26 @@ export function useSetUserActive() {
       queryClient.setQueryData<UserView[]>(userKeys.list(), (users) =>
         users?.map((u) => (u.id === updated.id ? updated : u)),
       )
+      void queryClient.invalidateQueries({ queryKey: userKeys.list() })
+    },
+  })
+}
+
+/**
+ * Move an orphan of a deleted trusted-header realm to another one. The answer
+ * replaces the user in the cached list at once, and the list is re-fetched,
+ * also after a refusal: the account may have been moved meanwhile.
+ */
+export function useSetUserRealm() {
+  const queryClient = useQueryClient()
+  return useMutation<UserView, ApiError, { id: number; realm: string }>({
+    mutationFn: ({ id, realm }) => setUserRealm(id, realm),
+    onSuccess: (updated) => {
+      queryClient.setQueryData<UserView[]>(userKeys.list(), (users) =>
+        users?.map((u) => (u.id === updated.id ? updated : u)),
+      )
+    },
+    onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: userKeys.list() })
     },
   })
