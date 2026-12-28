@@ -35,8 +35,34 @@ pub(crate) struct CommittedManifest {
     pub id: i64,
     /// Whether the image did not hold the manifest before.
     pub created: bool,
-    /// What became of each tag.
-    pub tags: Vec<(String, TagWrite)>,
+    /// What became of each tag, in the order they were given.
+    pub tags: Vec<TagChange>,
+}
+
+/// What writing a tag changed.
+pub(crate) enum TagChange {
+    Created,
+    /// The tag pointed at the manifest `previous` (its digest) before.
+    Moved {
+        previous: String,
+    },
+    /// The tag already pointed at the manifest.
+    Unchanged,
+}
+
+/// The outcome of [`Registry::store_manifest`].
+pub(crate) enum StoreOutcome {
+    Stored(CommittedManifest),
+    /// `tag` points at the manifest `existing` (its digest) and may not be
+    /// moved. The transaction was rolled back: neither the manifest nor any
+    /// tag was written.
+    TagKept {
+        tag: String,
+        existing: String,
+        /// The repository's immutability forbids the move, whatever the
+        /// caller asked for.
+        immutable: bool,
+    },
 }
 
 /// Refuse to commit a link whose blob turned out to be gone or being
@@ -508,6 +534,32 @@ impl Registry {
         parsed: &ParsedManifest,
         tags: &[String],
     ) -> ImgResult<CommittedManifest> {
+        match self
+            .store_manifest(t, principal, digest, body, parsed, tags, true)
+            .await?
+        {
+            StoreOutcome::Stored(committed) => Ok(committed),
+            StoreOutcome::TagKept { tag, .. } => {
+                Err(Failure::new(ImageError::TagImmutable { tag }))
+            }
+        }
+    }
+
+    /// [`Registry::commit_manifest`], for a caller that asks what the tags
+    /// pointed at. Without `move_tags` a tag is only created: one that
+    /// points at another manifest by the time it is written stays there,
+    /// whatever the repository allows ([`StoreOutcome::TagKept`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn store_manifest(
+        &self,
+        t: &Target,
+        principal: &Principal,
+        digest: &ContentDigest,
+        body: &Bytes,
+        parsed: &ParsedManifest,
+        tags: &[String],
+        move_tags: bool,
+    ) -> ImgResult<StoreOutcome> {
         // What must exist before the manifest may: its blobs (except those
         // that live elsewhere by definition) and, for an index, its
         // children.
@@ -581,16 +633,28 @@ impl Registry {
         let immutable = t.repo.immutable_tags();
         let mut written = Vec::with_capacity(tags.len());
         for tag in tags {
-            let may_move = !immutable || (tag == "latest" && t.repo.latest_mutable());
-            match oci_dao::set_tag(&mut tx, t.repo.id, &t.image, tag, manifest_id, may_move).await?
-            {
-                TagWrite::Refused => {
-                    return Err(Failure::new(ImageError::TagImmutable { tag: tag.clone() }));
-                }
-                write @ (TagWrite::Created | TagWrite::Moved { .. } | TagWrite::Unchanged) => {
-                    written.push((tag.clone(), write));
-                }
-            }
+            let mutable = !immutable || (tag == "latest" && t.repo.latest_mutable());
+            let may_move = mutable && move_tags;
+            written.push(
+                match oci_dao::set_tag(&mut tx, t.repo.id, &t.image, tag, manifest_id, may_move)
+                    .await?
+                {
+                    TagWrite::Created => TagChange::Created,
+                    TagWrite::Unchanged => TagChange::Unchanged,
+                    TagWrite::Moved { previous } => TagChange::Moved {
+                        previous: oci_dao::manifest_digest(&mut tx, previous).await?,
+                    },
+                    TagWrite::Refused { current } => {
+                        let existing = oci_dao::manifest_digest(&mut tx, current).await?;
+                        tx.rollback().await?;
+                        return Ok(StoreOutcome::TagKept {
+                            tag: tag.clone(),
+                            existing,
+                            immutable: !mutable,
+                        });
+                    }
+                },
+            );
         }
         let version = tags.first().cloned().unwrap_or_else(|| digest.to_string());
         self.record_mutation(
@@ -603,11 +667,11 @@ impl Registry {
         )
         .await?;
         tx.commit().await?;
-        Ok(CommittedManifest {
+        Ok(StoreOutcome::Stored(CommittedManifest {
             id: manifest_id,
             created,
             tags: written,
-        })
+        }))
     }
 
     /// Make sure the blob `digest`, whose content the format knows, is linked

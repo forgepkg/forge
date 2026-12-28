@@ -154,10 +154,11 @@ package through the SHA-256 its index lists.
    - A Docker tag is copied like `crane copy`: digests are kept, and the
      manifests go through the same checks as a `docker push` (every blob and
      child present, the repository's immutable tags). A layer the repository
-     holds already is not downloaded again. Then the referrers the
-     registry's referrers API lists for the tag's manifest (signatures,
-     SBOMs) are copied. A registry without that API keeps them under tags
-     (cosign's `sha256-<digest>.sig`, the referrers tag schema's
+     holds already is not downloaded again. A tag pushed to Forge while its
+     layers are copied follows `on_conflict` like one Forge had before. Then
+     the referrers the registry's referrers API lists for the tag's manifest
+     (signatures, SBOMs) are copied. A registry without that API keeps them
+     under tags (cosign's `sha256-<digest>.sig`, the referrers tag schema's
      `sha256-<digest>`), which are copied like any other. An untagged
      manifest no tag or referrer reaches is not copied, and a Docker schema 1
      manifest is refused as on a push (its tag fails).
