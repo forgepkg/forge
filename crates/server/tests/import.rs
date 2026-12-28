@@ -53,7 +53,8 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use common::{make_nupkg, make_nupkg_with_payload, ServerOpts, TestServer};
-use forge_server::import::ImportWorker;
+use forge_db::import_dao;
+use forge_server::import::{ImportStop, ImportWorker};
 use serde_json::{json, Value};
 use sha2::Digest;
 
@@ -1215,6 +1216,192 @@ async fn a_killed_import_resumes_without_duplicating_anything() {
     .await
     .unwrap();
     assert_eq!(shared, 0);
+}
+
+/// Expire the lease of the import `id`, as when the instance that ran it died.
+async fn expire_lease(srv: &TestServer, id: i64) {
+    let expired = sqlx::query(
+        "UPDATE repository_import SET locked_until = now() - interval '1 second' \
+         WHERE id = $1 AND state = 'running'",
+    )
+    .bind(id)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    assert_eq!(expired.rows_affected(), 1, "import {id} is not running");
+}
+
+/// Claim the import that is due as a worker does, and die with it: its lease
+/// expires. Returns the import's id.
+async fn claim_and_die(srv: &TestServer) -> Option<i64> {
+    let mut tx = forge_db::begin(&srv.pool).await.unwrap();
+    let now = forge_db::db_now(&mut *tx).await.unwrap();
+    let claimed = import_dao::claim_next(&mut tx, now, chrono::Duration::seconds(120))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let (import, _) = claimed?;
+    expire_lease(srv, import.id).await;
+    Some(import.id)
+}
+
+#[tokio::test]
+async fn an_import_whose_runs_kill_the_process_is_failed_after_three() {
+    let srv = forge().await;
+    let source = Source::start().await;
+    source.nuget(
+        "nuget-hosted",
+        "Acme.Lib",
+        "1.0.0",
+        make_nupkg("Acme.Lib", "1.0.0"),
+        "2021-01-01T00:00:00.000+00:00",
+    );
+    let repo = repo_name("nuget-deadly");
+    create_repo(&srv, json!({"name": repo, "kind": "hosted"})).await;
+    let id = start(&srv, &repo, from(source.feed_url("nuget-hosted"))).await;
+    // The import behind it in the queue.
+    let next_repo = repo_name("nuget-next");
+    create_repo(&srv, json!({"name": next_repo, "kind": "hosted"})).await;
+    let next = start(&srv, &next_repo, from(source.feed_url("nuget-hosted"))).await;
+
+    // The view counts each run that ended without its worker.
+    for died in 0..3 {
+        assert_eq!(claim_and_die(&srv).await, Some(id), "after {died} runs");
+        let view = get_import(&srv, &repo, id).await;
+        assert_eq!(view["state"], "running", "{view}");
+        assert_eq!(view["unfinished_runs"], died, "{view}");
+    }
+
+    // The third expired lease fails it; the same claim takes the next one.
+    let claimed = ImportWorker::new(srv.state.clone()).tick().await.unwrap();
+    assert_eq!(claimed, Some(next));
+    assert_eq!(
+        get_import(&srv, &next_repo, next).await["state"],
+        "completed"
+    );
+    let failed = get_import(&srv, &repo, id).await;
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert_eq!(failed["unfinished_runs"], 3);
+    assert_eq!(
+        failed["last_error"],
+        "the import's run did not finish 3 times; the instance may have run out of memory"
+    );
+    assert!(failed["finished_at"].is_string(), "{failed}");
+    assert_eq!(failed["has_password"], true);
+    assert_eq!(claim_and_die(&srv).await, None);
+
+    // Resumed by an administrator, it starts counting again.
+    let resumed = admin(
+        &srv,
+        reqwest::Method::POST,
+        &format!("/admin/repositories/{repo}/imports/{id}/resume"),
+        None,
+    )
+    .await;
+    assert_eq!(resumed.status(), 200);
+    let resumed: Value = resumed.json().await.unwrap();
+    assert_eq!(resumed["unfinished_runs"], 0, "{resumed}");
+    assert_eq!(claim_and_die(&srv).await, Some(id));
+    let done = run(&srv, &repo, id).await;
+    assert_eq!(done["state"], "completed", "{done}");
+    assert_eq!(done["unfinished_runs"], 1);
+}
+
+#[tokio::test]
+async fn an_import_being_cancelled_when_its_last_run_died_is_cancelled() {
+    let srv = forge().await;
+    let source = Source::start().await;
+    source.nuget(
+        "nuget-hosted",
+        "Acme.Lib",
+        "1.0.0",
+        make_nupkg("Acme.Lib", "1.0.0"),
+        "2021-01-01T00:00:00.000+00:00",
+    );
+    let repo = repo_name("nuget-cancel-deadly");
+    create_repo(&srv, json!({"name": repo, "kind": "hosted"})).await;
+    let id = start(&srv, &repo, from(source.feed_url("nuget-hosted"))).await;
+    for _ in 0..3 {
+        assert_eq!(claim_and_die(&srv).await, Some(id));
+    }
+    import_dao::cancel(&srv.pool, id).await.unwrap();
+    assert_eq!(claim_and_die(&srv).await, None);
+    let view = get_import(&srv, &repo, id).await;
+    assert_eq!(view["state"], "cancelled", "{view}");
+    assert_eq!(view["last_error"], Value::Null);
+    assert_eq!(view["cancel_requested"], false);
+}
+
+#[tokio::test]
+async fn an_import_outlives_any_number_of_ordinary_restarts() {
+    let srv = forge().await;
+    let source = Source::start().await;
+    for i in 0..3 {
+        let id = format!("Acme.Part{i}");
+        source.nuget(
+            "nuget-hosted",
+            &id,
+            "1.0.0",
+            make_nupkg(&id, "1.0.0"),
+            "2021-01-01T00:00:00.000+00:00",
+        );
+    }
+    let repo = repo_name("nuget-restarts");
+    create_repo(&srv, json!({"name": repo, "kind": "hosted"})).await;
+    let id = start(&srv, &repo, from(source.feed_url("nuget-hosted"))).await;
+    // Slow enough that no run ends before its instance is stopped.
+    source.with(|s| s.delay = Duration::from_secs(30));
+
+    for _ in 0..4 {
+        let stop = ImportStop::default();
+        let worker = ImportWorker::new(srv.state.clone())
+            .with_stop(stop.clone())
+            .spawn_loop();
+        wait_for_state(&srv, &repo, id, "running").await;
+        stop.stop().await;
+        // Released at once: no lease to wait for, and nothing counted. The
+        // stopped loop claims nothing more.
+        let view = get_import(&srv, &repo, id).await;
+        assert_eq!(view["state"], "queued", "{view}");
+        assert_eq!(view["unfinished_runs"], 0, "{view}");
+        assert!(!worker.is_finished());
+        worker.abort();
+    }
+
+    // A cancel that waited for the stopped run is done with it.
+    let stop = ImportStop::default();
+    let worker = ImportWorker::new(srv.state.clone())
+        .with_stop(stop.clone())
+        .spawn_loop();
+    wait_for_state(&srv, &repo, id, "running").await;
+    import_dao::cancel(&srv.pool, id).await.unwrap();
+    stop.stop().await;
+    worker.abort();
+    assert_eq!(get_import(&srv, &repo, id).await["state"], "cancelled");
+
+    source.with(|s| s.delay = Duration::ZERO);
+    let resumed = admin(
+        &srv,
+        reqwest::Method::POST,
+        &format!("/admin/repositories/{repo}/imports/{id}/resume"),
+        None,
+    )
+    .await;
+    assert_eq!(resumed.status(), 200);
+    let done = run(&srv, &repo, id).await;
+    assert_eq!(done["state"], "completed", "{done}");
+    assert_eq!(done["progress"]["imported"], 3);
+}
+
+/// Wait until the import is in `state`.
+async fn wait_for_state(srv: &TestServer, repo: &str, id: i64, state: &str) {
+    for _ in 0..200 {
+        if get_import(srv, repo, id).await["state"] == state {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("import {id} did not become {state}");
 }
 
 #[tokio::test]

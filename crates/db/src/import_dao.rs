@@ -59,6 +59,9 @@ pub struct RepositoryImport {
     #[serde(skip)]
     pub cursor: Option<String>,
     pub cancel_requested: bool,
+    /// Runs that ended without their worker finishing them (the instance
+    /// died, its lease expired), since the import was started or resumed.
+    pub unfinished_runs: i32,
     /// The `Server` header the source answered the preflight with.
     pub source_server: Option<String>,
     /// How many packages the feed's search found: what it reported in the
@@ -142,7 +145,7 @@ where
                public_key, username,
                (password_enc IS NOT NULL) AS "has_password!",
                on_conflict, concurrency, dry_run, state, phase, scan_listing, cursor,
-               cancel_requested, source_server, source_total,
+               cancel_requested, unfinished_runs, source_server, source_total,
                last_error, created_by, created_at, started_at, finished_at, updated_at
         FROM repository_import
         WHERE id = $1
@@ -166,7 +169,7 @@ pub async fn list(
                public_key, username,
                (password_enc IS NOT NULL) AS "has_password!",
                on_conflict, concurrency, dry_run, state, phase, scan_listing, cursor,
-               cancel_requested, source_server, source_total,
+               cancel_requested, unfinished_runs, source_server, source_total,
                last_error, created_by, created_at, started_at, finished_at, updated_at
         FROM repository_import
         WHERE repository_id = $1
@@ -224,27 +227,80 @@ pub async fn counts(pool: &PgPool, import_id: i64) -> sqlx::Result<HashMap<Strin
 
 // ── The worker's lease ──────────────────────────────────────────────────────
 
+/// How many runs of an import may end without their worker finishing them
+/// before the import is failed instead of claimed again.
+const MAX_UNFINISHED_RUNS: i32 = 3;
+
 /// Claim the oldest import that is queued, or running under a lease that
 /// expired (its instance died), and lease it until `now + lease` under a
 /// fresh `run_id`.
+///
+/// An expired lease is a run that ended without its worker, and is counted
+/// (`unfinished_runs`). The import may be what killed the instance, so one
+/// that reaches [`MAX_UNFINISHED_RUNS`] ends here (failed, or cancelled if an
+/// administrator had asked for that) and the claim goes on to the next.
 pub async fn claim_next(
     tx: &mut Transaction<'_, Postgres>,
     now: DateTime<Utc>,
     lease: Duration,
 ) -> sqlx::Result<Option<(RepositoryImport, Uuid)>> {
+    let error = format!(
+        "the import's run did not finish {MAX_UNFINISHED_RUNS} times; the instance may have run \
+         out of memory"
+    );
+    let given_up = sqlx::query!(
+        r#"
+        WITH dead AS (
+            SELECT id FROM repository_import
+            WHERE state = 'running' AND locked_until < $1 AND unfinished_runs + 1 >= $2
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE repository_import i
+        SET state = CASE WHEN i.cancel_requested THEN 'cancelled' ELSE 'failed' END,
+            last_error = CASE WHEN i.cancel_requested THEN NULL ELSE $3 END,
+            unfinished_runs = i.unfinished_runs + 1,
+            finished_at = $1,
+            updated_at = $1,
+            run_id = NULL,
+            locked_until = NULL,
+            cancel_requested = false
+        FROM dead
+        WHERE i.id = dead.id
+        RETURNING i.id, i.state, i.unfinished_runs
+        "#,
+        now,
+        MAX_UNFINISHED_RUNS,
+        error,
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    for import in given_up {
+        tracing::error!(
+            import = import.id,
+            state = %import.state,
+            unfinished_runs = import.unfinished_runs,
+            "import not claimed again: its runs ended without their worker"
+        );
+    }
+
     let run_id = Uuid::new_v4();
+    // The limit again: an import another transaction held locked above may be
+    // free by now, and is left to the next claim.
     let id = sqlx::query_scalar!(
         r#"
         WITH due AS (
             SELECT id FROM repository_import
             WHERE state IN ('queued', 'running')
-              AND (locked_until IS NULL OR locked_until < $1)
+              AND (locked_until IS NULL
+                   OR (locked_until < $1 AND unfinished_runs + 1 < $4))
             ORDER BY id
             FOR UPDATE SKIP LOCKED
             LIMIT 1
         )
         UPDATE repository_import i
-        SET state = 'running',
+        SET unfinished_runs = i.unfinished_runs
+                + CASE WHEN i.locked_until IS NULL THEN 0 ELSE 1 END,
+            state = 'running',
             run_id = $2,
             locked_until = $1 + make_interval(secs => $3),
             started_at = coalesce(i.started_at, $1),
@@ -256,6 +312,7 @@ pub async fn claim_next(
         now,
         run_id,
         lease.num_seconds() as f64,
+        MAX_UNFINISHED_RUNS,
     )
     .fetch_optional(&mut **tx)
     .await?;
@@ -263,6 +320,30 @@ pub async fn claim_next(
         return Ok(None);
     };
     Ok(get(&mut **tx, id).await?.map(|import| (import, run_id)))
+}
+
+/// Give up the lease of `run_id` before its run has ended, because the
+/// instance is shutting down: the import is queued again, for any instance to
+/// continue at once, and the run does not count as unfinished. One that is
+/// being cancelled is cancelled. Returns whether the lease was still held.
+pub async fn release(pool: &PgPool, id: i64, run_id: Uuid) -> sqlx::Result<bool> {
+    let res = sqlx::query!(
+        r#"
+        UPDATE repository_import
+        SET state = CASE WHEN cancel_requested THEN 'cancelled' ELSE 'queued' END,
+            finished_at = CASE WHEN cancel_requested THEN now() ELSE finished_at END,
+            updated_at = now(),
+            run_id = NULL,
+            locked_until = NULL,
+            cancel_requested = false
+        WHERE id = $1 AND run_id = $2 AND state = 'running'
+        "#,
+        id,
+        run_id,
+    )
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
 }
 
 /// Extend the lease of `run_id` to `until`. `false` once the lease is lost.
@@ -389,7 +470,7 @@ pub async fn cancel(pool: &PgPool, id: i64) -> sqlx::Result<Option<RepositoryImp
 }
 
 /// Queue a stopped import again, in `tx`: resume a cancelled or failed one
-/// where it stopped and, with `retry`, put its failed items (all, or the
+/// where it stopped, its unfinished runs counted from zero, and, with `retry`, put its failed items (all, or the
 /// ids in `only`) back to pending. Returns how many items will be retried,
 /// or `None` when the import is not stopped (or is gone, or another import
 /// of the repository is active).
@@ -403,7 +484,8 @@ pub async fn requeue(
         r#"
         UPDATE repository_import i
         SET state = 'queued', run_id = NULL, locked_until = NULL, finished_at = NULL,
-            last_error = NULL, cancel_requested = false, updated_at = now()
+            last_error = NULL, cancel_requested = false, unfinished_runs = 0,
+            updated_at = now()
         WHERE id = $1 AND state IN ('cancelled', 'failed', 'completed')
           AND NOT EXISTS (
               SELECT 1 FROM repository_import o

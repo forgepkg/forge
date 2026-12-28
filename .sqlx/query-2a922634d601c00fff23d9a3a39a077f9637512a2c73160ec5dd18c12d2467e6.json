@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE repository_import i\n        SET state = 'queued', run_id = NULL, locked_until = NULL, finished_at = NULL,\n            last_error = NULL, cancel_requested = false, unfinished_runs = 0,\n            updated_at = now()\n        WHERE id = $1 AND state IN ('cancelled', 'failed', 'completed')\n          AND NOT EXISTS (\n              SELECT 1 FROM repository_import o\n              WHERE o.repository_id = i.repository_id AND o.id <> i.id\n                AND o.state IN ('queued', 'running')\n          )\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2a922634d601c00fff23d9a3a39a077f9637512a2c73160ec5dd18c12d2467e6"
+}

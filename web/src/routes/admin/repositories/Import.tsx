@@ -541,6 +541,11 @@ function ImportCard({
         {active && imp.cancel_requested && (
           <StatusBadge tone="warn">cancelling</StatusBadge>
         )}
+        {imp.unfinished_runs > 0 && (
+          <StatusBadge tone="warn">
+            {`${imp.unfinished_runs} unfinished ${imp.unfinished_runs === 1 ? 'run' : 'runs'}`}
+          </StatusBadge>
+        )}
         <span className="fg-mono min-w-0 text-ink [overflow-wrap:anywhere]">
           {imp.url}
         </span>

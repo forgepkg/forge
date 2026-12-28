@@ -1,0 +1,14 @@
+-- ---------------------------------------------------------------------------
+-- Imports count the runs that ended without their worker (#824)
+--
+-- An import whose instance died is claimed again once its lease expires. When
+-- the import itself is what killed the instance (out of memory, a panic that
+-- aborts), that went on without end, one instance after another.
+--
+-- * `unfinished_runs`: how many runs of the import ended with their lease
+--   expired instead of their worker recording an outcome, since an
+--   administrator started or last resumed it. The claim that finds the lease
+--   expired counts it, and fails the import at the third. An instance that
+--   shuts down in order releases its import, which counts nothing.
+-- ---------------------------------------------------------------------------
+ALTER TABLE repository_import ADD COLUMN unfinished_runs integer NOT NULL DEFAULT 0;

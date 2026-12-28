@@ -145,6 +145,7 @@ use futures_util::{FutureExt, StreamExt, TryStreamExt};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::files::store::{self as file_store, Imported, ImportedFile};
@@ -170,6 +171,9 @@ const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// The lease a running import is held with; renewed every third of it.
 const LEASE_SECONDS: i64 = 120;
+
+/// How long a shutdown waits for the running import to be released.
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Pending items read at a time.
 const BATCH: i64 = 64;
@@ -370,22 +374,61 @@ pub fn source_url(import: &RepositoryImport, protocol: Protocol) -> String {
     }
 }
 
+/// Stops an [`ImportWorker`] in order: its run ends where it is and releases
+/// the import, which another instance continues at once. A worker that is
+/// only aborted leaves its lease to expire, and that counts as a run that
+/// killed its instance ([`import_dao::claim_next`]).
+#[derive(Clone, Default)]
+pub struct ImportStop {
+    stopped: CancellationToken,
+    /// Held while the worker claims, runs and releases an import.
+    busy: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl ImportStop {
+    /// Have the worker claim nothing more, and wait until it released the
+    /// import it runs (at most [`STOP_TIMEOUT`]).
+    pub async fn stop(&self) {
+        self.stopped.cancel();
+        if tokio::time::timeout(STOP_TIMEOUT, self.busy.lock())
+            .await
+            .is_err()
+        {
+            tracing::warn!("the running import was not released in time; its lease expires");
+        }
+    }
+}
+
 /// The worker running imports on this instance.
 pub struct ImportWorker {
     state: AppState,
+    stop: ImportStop,
 }
 
 impl ImportWorker {
     pub fn new(state: AppState) -> Self {
-        ImportWorker { state }
+        ImportWorker {
+            state,
+            stop: ImportStop::default(),
+        }
     }
 
-    /// Look for an import every few seconds and run each that is due.
+    /// Have `stop` stop this worker.
+    pub fn with_stop(mut self, stop: ImportStop) -> Self {
+        self.stop = stop;
+        self
+    }
+
+    /// Look for an import every few seconds and run each that is due, until
+    /// the worker is stopped; the loop then idles until it is aborted.
     pub fn spawn_loop(self) -> JoinHandle<()> {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(POLL_INTERVAL);
             loop {
                 ticker.tick().await;
+                if self.stop.stopped.is_cancelled() {
+                    std::future::pending::<()>().await;
+                }
                 loop {
                     match self.tick().await {
                         Ok(Some(_)) => {}
@@ -401,9 +444,13 @@ impl ImportWorker {
     }
 
     /// Claim one import that is due and run it until it completes, fails,
-    /// is cancelled or loses its lease. Returns its id, `None` when no
-    /// import is due.
+    /// is cancelled, loses its lease or the worker is stopped. Returns its
+    /// id, `None` when no import is due or the worker is stopped.
     pub async fn tick(&self) -> sqlx::Result<Option<i64>> {
+        let _busy = self.stop.busy.lock().await;
+        if self.stop.stopped.is_cancelled() {
+            return Ok(None);
+        }
         let pool = &self.state.pool;
         let claimed = {
             let mut tx = forge_db::begin(pool).await?;
@@ -439,12 +486,13 @@ impl ImportWorker {
             apt_release: tokio::sync::Mutex::new(None),
             apt_index: tokio::sync::Mutex::new(None),
         };
-        let end = AssertUnwindSafe(run.execute())
-            .catch_unwind()
-            .await
-            .unwrap_or_else(|panic| {
+        let end = tokio::select! {
+            biased;
+            end = AssertUnwindSafe(run.execute()).catch_unwind() => end.unwrap_or_else(|panic| {
                 End::Failed(format!("the import panicked: {}", panic_text(&*panic)))
-            });
+            }),
+            () = self.stop.stopped.cancelled() => End::Stopped,
+        };
         drop(heartbeat);
         let (state, error) = match &end {
             End::Completed => ("completed", None),
@@ -455,6 +503,12 @@ impl ImportWorker {
                     import = id,
                     "import lease lost; another instance continues it"
                 );
+                return Ok(Some(id));
+            }
+            End::Stopped => {
+                if import_dao::release(pool, id, run_id).await? {
+                    tracing::info!(import = id, "import released: the instance is stopping");
+                }
                 return Ok(Some(id));
             }
         };
@@ -474,6 +528,8 @@ enum End {
     Failed(String),
     /// Another instance holds the import now; it records the outcome.
     LeaseLost,
+    /// The instance is shutting down; another continues the import.
+    Stopped,
 }
 
 fn db_failed(e: sqlx::Error) -> End {
