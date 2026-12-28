@@ -24,7 +24,7 @@ use forge_core::net::ssrf::validate_url;
 use forge_db::model::{
     DeploymentPolicy, PackageDelayOverride, RepoKind, Repository, CONTENT_DISPOSITION_KEY,
     DEPLOYMENT_POLICY_KEY, DOCKER_HOST_KEY, FORMAT_OPTIONS_KEY, IMMUTABLE_TAGS_KEY,
-    LATEST_MUTABLE_KEY, MAX_AGE_SECONDS_KEY, MAX_UPLOAD_BYTES_KEY, NUGET_FORMAT,
+    LATEST_MUTABLE_KEY, MAX_AGE_SECONDS_KEY, MAX_UPLOAD_BYTES_KEY, MUTABLE_TAGS_KEY, NUGET_FORMAT,
     PACKAGE_DELAY_OVERRIDES_KEY, PREFER_HOSTED_KEY, RESERVED_PREFIXES_KEY, WRITABLE_MEMBER_ID_KEY,
 };
 use forge_db::repository_dao::{self, NewRepository, RepositoryUpdate};
@@ -70,6 +70,9 @@ pub struct RepoView {
     pub immutable_tags: bool,
     /// Hosted docker with immutable tags: `latest` may still be moved.
     pub latest_mutable: bool,
+    /// Hosted docker with immutable tags: the patterns of the other tags that
+    /// may still be moved (see [`crate::images::mutable`]).
+    pub mutable_tags: Vec<String>,
     /// Docker group: the hosted member pushes to the group go to, by its
     /// current name (it is stored by id).
     pub writable_member: Option<String>,
@@ -118,6 +121,11 @@ impl RepoView {
             host: r.docker_host().map(str::to_string),
             immutable_tags: r.immutable_tags(),
             latest_mutable: r.immutable_tags() && r.latest_mutable(),
+            mutable_tags: if r.immutable_tags() {
+                r.mutable_tags()
+            } else {
+                Vec::new()
+            },
             writable_member: r
                 .writable_member_id()
                 .and_then(|id| names.get(&id).cloned()),
@@ -198,6 +206,11 @@ pub struct CreateRepo {
     /// Hosted docker only: with `immutable_tags`, `latest` may still move.
     #[serde(default)]
     pub latest_mutable: Option<bool>,
+    /// Hosted docker only: with `immutable_tags`, the tags these patterns
+    /// match may still move: a tag of any image (`10.*`), or an image and a
+    /// tag (`team/*:*`).
+    #[serde(default)]
+    pub mutable_tags: Option<Vec<String>>,
     /// Docker or package group only: the hosted member of its format a
     /// push or publish to the group goes to.
     #[serde(default)]
@@ -246,9 +259,11 @@ pub struct CreateRepo {
 ///   `"upstream_credentials_dropped": true` and a warning is logged.
 /// * Turning `anonymous_read` off also deletes the anonymous role's unscoped
 ///   `read` grant on the repository, so anonymous access really ends.
-/// * Docker options (`host`, `immutable_tags`, `latest_mutable`) follow the
-///   same rules (`host`: `null` clears) and are refused on other formats; a
-///   docker or package group's `writable_member` too (`null` clears).
+/// * Docker options (`host`, `immutable_tags`, `latest_mutable`,
+///   `mutable_tags`) follow the same rules (`host`: `null` clears;
+///   `mutable_tags`: a list replaces the whole list) and are refused on other
+///   formats; a docker or package group's `writable_member` too (`null`
+///   clears).
 /// * `max_upload_bytes` (hosted only): `null` clears it, back to the default
 ///   of the repository's format.
 /// * Raw options (`content_disposition`, `max_age_seconds`) are refused on
@@ -288,6 +303,8 @@ pub struct UpdateRepo {
     pub immutable_tags: Option<bool>,
     /// Hosted docker only.
     pub latest_mutable: Option<bool>,
+    /// Hosted docker only; replaces the whole list (`[]` clears it).
+    pub mutable_tags: Option<Vec<String>>,
     /// Docker group only; `null` clears it (pushes to the group are refused).
     #[serde(default, deserialize_with = "double_option")]
     pub writable_member: Option<Option<String>>,
@@ -775,6 +792,7 @@ pub async fn create(State(state): State<AppState>, Json(body): Json<CreateRepo>)
             host: body.host.clone().map(Some),
             immutable_tags: body.immutable_tags,
             latest_mutable: body.latest_mutable,
+            mutable_tags: body.mutable_tags.clone(),
             writable_member: body.writable_member.clone().map(Some),
         },
         &serde_json::Map::new(),
@@ -1132,15 +1150,16 @@ struct DockerOptions {
     host: Option<Option<String>>,
     immutable_tags: Option<bool>,
     latest_mutable: Option<bool>,
+    mutable_tags: Option<Vec<String>>,
     writable_member: Option<Option<String>>,
 }
 
 impl DockerOptions {
-    fn any(&self) -> bool {
-        self.host.is_some()
-            || self.immutable_tags.is_some()
+    /// Whether an option about moving tags is given.
+    fn tags(&self) -> bool {
+        self.immutable_tags.is_some()
             || self.latest_mutable.is_some()
-            || self.writable_member.is_some()
+            || self.mutable_tags.is_some()
     }
 }
 
@@ -1165,12 +1184,12 @@ async fn docker_options(
 ) -> Result<serde_json::Map<String, serde_json::Value>, Response> {
     let mut config = existing.clone();
     let Some(images) = images else {
-        let writable_only = options.host.is_none()
-            && options.immutable_tags.is_none()
-            && options.latest_mutable.is_none();
-        if options.any() && !(writable_only && writable.is_some()) {
+        if options.host.is_some()
+            || options.tags()
+            || (options.writable_member.is_some() && writable.is_none())
+        {
             return Err(bad_request(
-                "host, immutable_tags and latest_mutable are only valid for docker repositories, writable_member for docker and package groups",
+                "host, immutable_tags, latest_mutable and mutable_tags are only valid for docker repositories, writable_member for docker and package groups",
             ));
         }
         return writable_member_option(state, writable, kind, id, options.writable_member, config)
@@ -1189,11 +1208,9 @@ async fn docker_options(
              lowercase letters and digits, separated by '.', '_', '__' or '-'"
         )));
     }
-    if (options.immutable_tags.is_some() || options.latest_mutable.is_some())
-        && kind != RepoKind::Hosted
-    {
+    if options.tags() && kind != RepoKind::Hosted {
         return Err(bad_request(
-            "immutable_tags and latest_mutable are only valid for hosted repositories",
+            "immutable_tags, latest_mutable and mutable_tags are only valid for hosted repositories",
         ));
     }
     match options.host {
@@ -1211,6 +1228,10 @@ async fn docker_options(
     }
     if let Some(latest) = options.latest_mutable {
         config.insert(LATEST_MUTABLE_KEY.into(), json!(latest));
+    }
+    if let Some(patterns) = &options.mutable_tags {
+        let patterns = crate::images::mutable::normalize(patterns).map_err(bad_request)?;
+        config.insert(MUTABLE_TAGS_KEY.into(), json!(patterns));
     }
     writable_member_option(
         state,
@@ -1490,6 +1511,7 @@ pub async fn update(
             host: body.host.clone(),
             immutable_tags: body.immutable_tags,
             latest_mutable: body.latest_mutable,
+            mutable_tags: body.mutable_tags.clone(),
             writable_member: body.writable_member.clone(),
         },
         &stored_config,

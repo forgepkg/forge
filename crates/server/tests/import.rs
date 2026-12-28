@@ -2807,6 +2807,20 @@ async fn an_overwriting_import_moves_a_tag_pushed_meanwhile_and_names_what_it_re
 }
 
 #[tokio::test]
+async fn an_overwriting_import_moves_an_immutable_tag_only_when_mutable_tags_names_it() {
+    let settings = |pattern: &str| json!({"immutable_tags": true, "mutable_tags": [pattern]});
+    let raced = push_during_the_copy("overwrite", settings("team/*:1.*"), true, false).await;
+    assert_eq!(raced.tagged().await, raced.source);
+    assert_eq!(raced.item["state"], "replaced", "{}", raced.item);
+
+    let raced = push_during_the_copy("overwrite", settings("other/*:1.*"), false, false).await;
+    assert_eq!(raced.tagged().await, raced.pushed);
+    assert_eq!(raced.item["state"], "conflict", "{}", raced.item);
+    let detail = raced.item["detail"].as_str().unwrap();
+    assert!(detail.contains("immutable"), "{detail}");
+}
+
+#[tokio::test]
 async fn without_the_referrers_api_a_referrer_comes_through_the_tag_schema() {
     let srv = forge().await;
     let source = Source::start().await;
