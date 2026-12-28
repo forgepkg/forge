@@ -1618,6 +1618,69 @@ async fn invalidate_cache_and_deletes_evict_checked_packages() {
     assert_eq!(seen(), 3);
 }
 
+/// Pointing a proxy at another upstream empties its cache: neither a package
+/// kept for good nor an index within its metadata TTL is the previous
+/// upstream's any more (#806). An update that keeps the URL keeps the files.
+#[tokio::test]
+async fn a_repointed_proxy_serves_the_new_upstreams_files() {
+    const PACKAGES: &str = "dists/bookworm/main/binary-amd64/Packages";
+    const RELEASE: &str = "dists/bookworm/InRelease";
+    let srv = common::start().await;
+    // Two mirrors with another build of one package under the same path.
+    let mut mirrors = Vec::new();
+    for section in ["devel", "utils"] {
+        let hello = deb("hello", "2.10-3", "amd64", section);
+        let files = [
+            (HELLO, hello.clone()),
+            (PACKAGES, hello_index(&hello)),
+            (RELEASE, format!("Release of {section}").into_bytes()),
+        ];
+        let state = Arc::new(Mirror::default());
+        let url = mirror(state.clone()).await;
+        state.files.lock().unwrap().extend(
+            files
+                .iter()
+                .map(|(path, body)| (format!("debian/{path}"), body.clone())),
+        );
+        mirrors.push((state, format!("{url}/debian/"), files));
+    }
+    let (first, second) = (&mirrors[0], &mirrors[1]);
+    let name = format!("aptrepoint{}", unique());
+    create(
+        &srv,
+        json!({"name": name, "kind": "proxy", "format": "apt", "remote_url": first.1,
+               "metadata_ttl_seconds": 3600, "options": {"distribution": "bookworm"}}),
+    )
+    .await;
+    let apt = Apt::new(&srv, &name).await;
+    let update = async |body: Value| {
+        let path = format!("/admin/repositories/{name}");
+        let (status, text) = admin(&srv, reqwest::Method::PUT, &path, Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+    };
+    for (path, body) in &first.2 {
+        assert_eq!(apt.get(path).await, (StatusCode::OK, body.clone()));
+    }
+
+    // The same upstream: the package is served from the cache.
+    update(json!({"remote_url": first.1, "metadata_ttl_seconds": 7200})).await;
+    for (path, body) in &first.2 {
+        assert_eq!(apt.get(path).await, (StatusCode::OK, body.clone()));
+    }
+    let seen = |path: &str| first.0.seen.lock().unwrap()[&format!("debian/{path}")];
+    assert_eq!(seen(HELLO), 1);
+
+    let requests = first.0.requests.load(Ordering::SeqCst);
+    update(json!({"remote_url": second.1})).await;
+    for (path, body) in &second.2 {
+        assert!(
+            apt.get(path).await == (StatusCode::OK, body.clone()),
+            "{path} is not the new upstream's"
+        );
+    }
+    assert_eq!(first.0.requests.load(Ordering::SeqCst), requests);
+}
+
 /// A generation of a mirror without `Acquire-By-Hash` (reprepro's and
 /// aptly's default): its `InRelease`, `Release`, `Release.gpg` and
 /// `Packages.gz`, the indexes listing `Packages.gz` as it is.
