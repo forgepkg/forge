@@ -161,8 +161,10 @@ pub async fn invalidate(
 }
 
 /// The invalidation's writes, in one transaction: the cached-version rows
-/// before the repository row, the order a repository delete takes them in.
-/// `None` when the repository was deleted meanwhile.
+/// before the repository row, the order a repository delete takes them in,
+/// but an image proxy's tags after it, the order everything that writes them
+/// takes them in (`oci_dao::lock_image`, #916). `None` when the repository
+/// was deleted meanwhile.
 async fn forget(
     state: &AppState,
     repo: &forge_db::model::Repository,
@@ -186,6 +188,9 @@ async fn forget(
             raw_dao::expire_file_check(&mut *tx, repo.id, prefix).await?
         });
     } else if stores_images {
+        if !repository_dao::touch_repository(&mut *tx, repo.id).await? {
+            return Ok(None);
+        }
         invalidated.tags_expired = oci_dao::expire_tags(&mut tx, repo.id, package).await?;
     } else {
         invalidated.not_found_cleared =
@@ -201,7 +206,7 @@ async fn forget(
             }
         }
     }
-    if !repository_dao::touch_repository(&mut *tx, repo.id).await? {
+    if !stores_images && !repository_dao::touch_repository(&mut *tx, repo.id).await? {
         return Ok(None);
     }
     // After the repository row, the order its delete takes them in.

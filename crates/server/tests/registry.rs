@@ -4626,6 +4626,291 @@ async fn invalidating_a_proxy_cache_asks_the_upstream_again() {
     assert_eq!(resp.status(), 400);
 }
 
+/// A server on a database of its own, so that waiting for a lock wait
+/// (`common::wait_for_lock_wait`) never sees another test's.
+async fn start_alone() -> TestServer {
+    common::start_with(
+        common::fresh_pool().await,
+        common::ServerOpts {
+            bootstrap_admin: Some((format!("admin{}@example.com", unique()), "adminpw".into())),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// The statement a cache invalidation updates the repository row with
+/// (`repository_dao::touch_repository`), as `common::wait_for_lock_wait`
+/// matches it.
+const TOUCH_REPOSITORY: &str = "%UPDATE repository%greatest(now()%";
+
+/// Create a docker proxy of `mock` that asks it about a tag on every pull.
+async fn revalidating_proxy(srv: &TestServer, mock: &MockRegistry) -> (String, i64) {
+    let proxy = repo_name("proxy");
+    let created = create_repo(
+        srv,
+        json!({
+            "name": proxy, "kind": "proxy", "format": "docker", "remote_url": mock.base(),
+            "upstream_username": "upstream", "upstream_password": "secret",
+            "metadata_ttl_seconds": 0
+        }),
+    )
+    .await;
+    (proxy, created["id"].as_i64().unwrap())
+}
+
+/// Start `POST …/proxy-cache/invalidate` and return its status, once it is
+/// done.
+fn invalidate_cache(
+    srv: &TestServer,
+    proxy: &str,
+    body: Value,
+) -> tokio::task::JoinHandle<reqwest::StatusCode> {
+    let (u, p) = srv.admin_basic();
+    let request = srv
+        .client()
+        .post(format!(
+            "{}/admin/repositories/{proxy}/proxy-cache/invalidate",
+            srv.base_url
+        ))
+        .basic_auth(u, Some(p))
+        .json(&body);
+    tokio::spawn(async move { request.send().await.unwrap().status() })
+}
+
+/// An administrator invalidates a proxy's cache while a pull caches the
+/// manifest a tag moved to (#916). The pull holds the repository row and
+/// then writes the tag; the invalidation wrote the tags and then the
+/// repository row, so each waited for the other, Postgres aborted one, and
+/// it answered 500. The invalidation takes the repository row first too.
+#[tokio::test]
+async fn an_invalidation_and_a_proxys_pull_wait_for_each_other_instead_of_deadlocking() {
+    let srv = start_alone().await;
+    let mock = MockRegistry::start().await;
+    let (proxy, repo_id) = revalidating_proxy(&srv, &mock).await;
+    let oci = Arc::new(admin_oci(&srv).await);
+    for (image_name, body) in [
+        ("library/named", json!({"package": "library/named"})),
+        ("library/every", json!({})),
+    ] {
+        let name = format!("{proxy}/{image_name}");
+        let old = image(&config("amd64"), &[b"old"]);
+        mock.put(image_name, "1.0", OCI_MANIFEST, &old);
+        assert_eq!(oci.get(&name, "manifests/1.0").await.status(), 200);
+        let new = image(&config("arm64"), &[b"new"]);
+        mock.put(image_name, "1.0", OCI_MANIFEST, &new);
+
+        // The pull holds the repository row and stops at the image's lock.
+        let mut blocker = srv.pool.begin().await.unwrap();
+        forge_db::oci_dao::lock_image(&mut blocker, repo_id, image_name)
+            .await
+            .unwrap();
+        let pull = tokio::spawn({
+            let (oci, name) = (oci.clone(), name.clone());
+            async move { oci.get(&name, "manifests/1.0").await }
+        });
+        common::wait_for_lock_wait(&srv.pool, &[IMAGE_LOCK]).await;
+        // The invalidation starts meanwhile and waits for the repository.
+        let invalidation = invalidate_cache(&srv, &proxy, body);
+        common::wait_for_lock_wait(&srv.pool, &[TOUCH_REPOSITORY]).await;
+
+        // The pull goes on to the tag; neither is aborted.
+        blocker.rollback().await.unwrap();
+        let pulled = pull.await.unwrap();
+        let invalidated = invalidation.await.unwrap();
+        assert_eq!((pulled.status().as_u16(), invalidated.as_u16()), (200, 200));
+        assert_eq!(
+            pulled.headers()["docker-content-digest"],
+            sha(&new).as_str()
+        );
+        let expired: bool = sqlx::query_scalar(
+            "SELECT checked_at = 'epoch' FROM oci_tag WHERE repository_id = $1 AND image = $2",
+        )
+        .bind(repo_id)
+        .bind(image_name)
+        .fetch_one(&srv.pool)
+        .await
+        .unwrap();
+        assert!(expired, "{image_name}: the invalidation ran after the pull");
+    }
+}
+
+/// Image retention on a proxy holds the repository row (its run's fence,
+/// `retention_dao::lock_run_fence`) and then locks an image's manifests and
+/// tags: with an invalidation, the same cycle as a pull's (#916).
+#[tokio::test]
+async fn an_invalidation_and_image_retention_wait_for_each_other_instead_of_deadlocking() {
+    let srv = start_alone().await;
+    let mock = MockRegistry::start().await;
+    let (proxy, repo_id) = revalidating_proxy(&srv, &mock).await;
+    let oci = admin_oci(&srv).await;
+    let manifest = image(&config("amd64"), &[b"layer"]);
+    for tag in ["1.0", "2.0"] {
+        mock.put("library/base", tag, OCI_MANIFEST, &manifest);
+        let resp = oci
+            .get(
+                &format!("{proxy}/library/base"),
+                &format!("manifests/{tag}"),
+            )
+            .await;
+        assert_eq!(resp.status(), 200);
+    }
+    for body in [json!({"package": "library/base"}), json!({})] {
+        // A retention batch passed its fence...
+        let mut retention = srv.pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM repository WHERE id = $1 FOR SHARE")
+            .bind(repo_id)
+            .execute(&mut *retention)
+            .await
+            .unwrap();
+        // ...when the invalidation starts and waits for the repository.
+        let invalidation = invalidate_cache(&srv, &proxy, body);
+        common::wait_for_lock_wait(&srv.pool, &[TOUCH_REPOSITORY]).await;
+        // Retention goes on to the image; neither is aborted.
+        let locked =
+            forge_db::oci_dao::lock_image_for_retention(&mut retention, repo_id, "library/base")
+                .await;
+        let locked = locked.map(|(tags, manifests)| (tags.len(), manifests.len()));
+        retention.commit().await.unwrap();
+        let invalidated = invalidation.await.unwrap();
+        assert_eq!(locked.expect("retention is not aborted"), (2, 1));
+        assert_eq!(invalidated, 200);
+    }
+}
+
+/// A repoint and a delete of a proxy hold the repository row and then purge
+/// its tags and manifests (`oci_dao::purge_repository`): with an
+/// invalidation, the same cycle again (#916).
+#[tokio::test]
+async fn an_invalidation_and_a_proxys_purge_wait_for_each_other_instead_of_deadlocking() {
+    let srv = start_alone().await;
+    let mock = MockRegistry::start().await;
+    let (u, p) = srv.admin_basic();
+    for (purge, purged, invalidated) in [("repoint", 200, 200), ("delete", 204, 404)] {
+        let (proxy, repo_id) = revalidating_proxy(&srv, &mock).await;
+        let manifest = image(&config("amd64"), &[b"layer"]);
+        mock.put("library/base", "1.0", OCI_MANIFEST, &manifest);
+        let resp = admin_oci(&srv)
+            .await
+            .get(&format!("{proxy}/library/base"), "manifests/1.0")
+            .await;
+        assert_eq!(resp.status(), 200);
+
+        // The purge holds the repository row and stops before the tags, at
+        // an upload session another transaction holds.
+        sqlx::query(
+            "INSERT INTO oci_upload (id, repository_id, image) \
+             VALUES (gen_random_uuid(), $1, 'library/base')",
+        )
+        .bind(repo_id)
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+        let mut blocker = srv.pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM oci_upload WHERE repository_id = $1 FOR UPDATE")
+            .bind(repo_id)
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let url = format!("{}/admin/repositories/{proxy}", srv.base_url);
+        let request = match purge {
+            "repoint" => srv
+                .client()
+                .put(url)
+                .json(&json!({"remote_url": "http://127.0.0.1:9"})),
+            _ => srv.client().delete(url),
+        }
+        .basic_auth(&u, Some(&p));
+        let purging = tokio::spawn(async move { request.send().await.unwrap().status() });
+        common::wait_for_lock_wait(&srv.pool, &["%DELETE FROM oci_upload WHERE%"]).await;
+        // The invalidation starts meanwhile and waits for the repository.
+        let invalidation = invalidate_cache(&srv, &proxy, json!({}));
+        common::wait_for_lock_wait(&srv.pool, &[TOUCH_REPOSITORY]).await;
+
+        // The purge goes on to the tags; neither is aborted.
+        blocker.rollback().await.unwrap();
+        let statuses = (
+            purging.await.unwrap().as_u16(),
+            invalidation.await.unwrap().as_u16(),
+        );
+        assert_eq!(statuses, (purged, invalidated), "{purge}");
+        let left: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM oci_manifest WHERE repository_id = $1")
+                .bind(repo_id)
+                .fetch_one(&srv.pool)
+                .await
+                .unwrap();
+        assert_eq!(left, 0, "{purge}");
+    }
+}
+
+/// A proxy that caches a config completes the summaries of every manifest
+/// naming it, in one statement that locks them in the order it finds them
+/// (#916). Another writer of the image locks two of them in its own order (a
+/// moved tag: the manifest it points at and then the one it leaves), and in
+/// one of the two orders each waited for a manifest the other held. Both take
+/// the image's lock first.
+#[tokio::test]
+async fn completing_an_images_summaries_waits_for_its_other_writers() {
+    let srv = start_alone().await;
+    let mock = MockRegistry::start().await;
+    let (proxy, repo_id) = revalidating_proxy(&srv, &mock).await;
+    let oci = Arc::new(admin_oci(&srv).await);
+    // The first pull downloads the config, the second links what the proxy
+    // has: both complete the summaries.
+    let cfg = config("amd64");
+    mock.put_blob(&cfg);
+    for (image_name, order) in [("library/up", [0, 1]), ("library/down", [1, 0])] {
+        let name = format!("{proxy}/{image_name}");
+        let mut manifests = Vec::new();
+        for tag in ["1.0", "2.0"] {
+            let manifest = image(&cfg, &[tag.as_bytes()]);
+            mock.put(image_name, tag, OCI_MANIFEST, &manifest);
+            let resp = oci.get(&name, &format!("manifests/{tag}")).await;
+            assert_eq!(resp.status(), 200);
+            manifests.push(manifest_id(&srv, repo_id, image_name, &sha(&manifest)).await);
+        }
+
+        // The writer holds one of the manifests when the config is pulled.
+        let lock = "SELECT 1 FROM oci_manifest WHERE id = $1 FOR UPDATE";
+        let mut writer = srv.pool.begin().await.unwrap();
+        forge_db::oci_dao::lock_image(&mut writer, repo_id, image_name)
+            .await
+            .unwrap();
+        sqlx::query(lock)
+            .bind(manifests[order[0]])
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        let pull = tokio::spawn({
+            let (oci, path) = (oci.clone(), format!("blobs/{}", sha(&cfg)));
+            async move { oci.get(&name, &path).await.status() }
+        });
+        common::wait_for_lock_wait(
+            &srv.pool,
+            &[IMAGE_LOCK, "%UPDATE oci_manifest%config_digest%"],
+        )
+        .await;
+        // It goes on to the other; neither is aborted.
+        sqlx::query(lock)
+            .bind(manifests[order[1]])
+            .execute(&mut *writer)
+            .await
+            .expect("the image's writer is not aborted");
+        writer.commit().await.unwrap();
+        assert_eq!(pull.await.unwrap(), 200);
+        let completed: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM oci_manifest \
+             WHERE id = ANY($1) AND summary->>'platform' = 'linux/amd64'",
+        )
+        .bind(&manifests)
+        .fetch_one(&srv.pool)
+        .await
+        .unwrap();
+        assert_eq!(completed, 2, "{image_name}: both summaries are complete");
+    }
+}
+
 #[tokio::test]
 async fn a_proxy_links_only_blobs_its_own_upstream_served() {
     let srv = common::start().await;

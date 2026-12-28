@@ -1089,10 +1089,25 @@ impl Registry {
         let keys: Vec<String> = part.keys().cloned().collect();
         let mut merged = serde_json::json!({});
         merge(&mut merged, part);
-        if let Err(e) =
-            oci_dao::complete_config_summary(pool, repo.id, image, digest.as_str(), &merged, &keys)
-                .await
-        {
+        let completed = async {
+            let mut tx = forge_db::begin(pool).await?;
+            // Repointed or deleted meanwhile: the manifests are gone.
+            if !oci_dao::lock_proxy_upstream(&mut tx, repo.id, repo.remote_url.as_deref()).await? {
+                return Ok(());
+            }
+            oci_dao::complete_config_summary(
+                &mut tx,
+                repo.id,
+                image,
+                digest.as_str(),
+                &merged,
+                &keys,
+            )
+            .await?;
+            tx.commit().await
+        }
+        .await;
+        if let Err(e) = completed {
             tracing::warn!(error = %e, "registry proxy: completing manifest summaries failed");
         }
     }

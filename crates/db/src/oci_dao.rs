@@ -125,6 +125,11 @@ pub async fn lock_proxy_upstream(
 /// references were released. The caller must hold the repository row
 /// `FOR UPDATE` (as for `component_dao::hard_delete_all_components`), which
 /// blocks new inserts until the repository itself is deleted.
+///
+/// That lock also stands in for the images' own ([`lock_image`]): only a
+/// proxy is purged with images in it, and whatever locks several rows of a
+/// proxy's images holds the repository row first, so none of it runs beside
+/// this (#916).
 pub async fn purge_repository(
     tx: &mut Transaction<'_, Postgres>,
     repository_id: i64,
@@ -592,6 +597,15 @@ pub async fn sweep_link(
 /// lock on a manifest or a tag of the image brings the deadlock back; a
 /// transaction never locks two images. Two names that hash alike share a
 /// lock, which only makes their writers take turns.
+///
+/// In a proxy the repository row comes before the image's lock (#916): a
+/// cache fill ([`lock_proxy_upstream`]) and image retention
+/// (`retention_dao::lock_run_fence`) hold it `FOR SHARE` and then lock the
+/// image. A write that spans a proxy's images cannot take the lock of each,
+/// so it takes the repository row alone, in a mode that excludes `FOR SHARE`,
+/// before its first row lock on a manifest or a tag: [`expire_tags`] and
+/// [`purge_repository`]. This does not carry over to a hosted repository,
+/// whose pushes and deletes lock the image without the repository row.
 pub async fn lock_image(
     conn: &mut PgConnection,
     repository_id: i64,
@@ -727,6 +741,12 @@ pub async fn mark_tag_checked(
 /// Make a proxy's cached tags of `image`, or of every image (`None`), due for
 /// revalidation: the next pull of each asks the upstream what it points at
 /// now. Returns how many tags.
+///
+/// The tags are locked in no particular order, and those of several images
+/// without the images' locks ([`lock_image`]): the caller's transaction must
+/// have updated the repository row first (`repository_dao::touch_repository`),
+/// which a cache fill, image retention and a purge hold before they lock a
+/// tag.
 pub async fn expire_tags(
     tx: &mut Transaction<'_, Postgres>,
     repository_id: i64,
@@ -935,14 +955,20 @@ pub async fn config_media_type(
 /// Merge `part`, what the config `config_digest` holds, into the summaries
 /// of the image's manifests that name it as their config and hold none of
 /// `keys` yet (a proxy caches a manifest before its config).
+///
+/// The manifests are locked in the order the statement finds them, so the
+/// image is locked first ([`lock_image`]). The caller's transaction holds the
+/// proxy's repository row before that ([`lock_proxy_upstream`]), against a
+/// purge ([`purge_repository`]).
 pub async fn complete_config_summary(
-    pool: &PgPool,
+    tx: &mut Transaction<'_, Postgres>,
     repository_id: i64,
     image: &str,
     config_digest: &str,
     part: &JsonValue,
     keys: &[String],
 ) -> sqlx::Result<()> {
+    lock_image(tx, repository_id, image).await?;
     sqlx::query(
         r#"
         UPDATE oci_manifest
@@ -957,7 +983,7 @@ pub async fn complete_config_summary(
     .bind(config_digest)
     .bind(part)
     .bind(keys)
-    .execute(pool)
+    .execute(&mut **tx)
     .await?;
     Ok(())
 }
