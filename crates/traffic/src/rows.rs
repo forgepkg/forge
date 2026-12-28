@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use parquet::basic::Compression;
+use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::writer::SerializedFileWriter;
@@ -101,8 +102,23 @@ impl From<DayRowWithoutArea> for DayRow {
     }
 }
 
-/// `rows` as a Parquet file, in one row group.
-pub(crate) fn encode<T>(rows: &[T]) -> anyhow::Result<Vec<u8>>
+/// The Parquet key-value metadata of a day file that says how many of its
+/// instance's minute files it holds ([`crate::layout`]): the ones numbered up
+/// to it.
+const MINUTES: &str = "forge.minutes";
+
+/// A file read back.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct DayFile {
+    pub rows: Vec<DayRow>,
+    /// The last minute file whose requests a day file holds; `0` in a minute
+    /// file, and in a day file written before Forge wrote any.
+    pub minutes: u32,
+}
+
+/// `rows` as a Parquet file, in one row group; the day file that holds the
+/// minute files numbered up to `minutes`, when that is not `0`.
+pub(crate) fn encode<T>(rows: &[T], minutes: u32) -> anyhow::Result<Vec<u8>>
 where
     for<'a> &'a [T]: RecordWriter<T>,
 {
@@ -110,6 +126,9 @@ where
     let props = WriterProperties::builder()
         .set_compression(Compression::SNAPPY)
         .set_created_by(format!("forge {}", env!("CARGO_PKG_VERSION")))
+        .set_key_value_metadata(
+            (minutes > 0).then(|| vec![KeyValue::new(MINUTES.to_string(), minutes.to_string())]),
+        )
         .build();
     let mut writer = SerializedFileWriter::new(Vec::new(), schema, Arc::new(props))?;
     let mut group = writer.next_row_group()?;
@@ -118,16 +137,25 @@ where
     Ok(writer.into_inner()?)
 }
 
-/// The rows of the day file `bytes`, whichever version of Forge wrote it.
-pub(crate) fn decode(bytes: Bytes) -> anyhow::Result<Vec<DayRow>> {
+/// The day or minute file `bytes`, whichever version of Forge wrote it.
+pub(crate) fn decode(bytes: Bytes) -> anyhow::Result<DayFile> {
     let reader = SerializedFileReader::new(bytes)?;
-    let columns = reader.metadata().file_metadata().schema_descr();
-    if columns.columns().iter().any(|c| c.name() == "area") {
-        read_rows(&reader)
+    let metadata = reader.metadata().file_metadata();
+    let minutes = metadata
+        .key_value_metadata()
+        .and_then(|pairs| pairs.iter().find(|pair| pair.key == MINUTES))
+        .and_then(|pair| pair.value.as_deref())
+        .map(str::parse)
+        .transpose()?
+        .unwrap_or(0);
+    let columns = metadata.schema_descr();
+    let rows = if columns.columns().iter().any(|c| c.name() == "area") {
+        read_rows(&reader)?
     } else {
         let rows: Vec<DayRowWithoutArea> = read_rows(&reader)?;
-        Ok(rows.into_iter().map(DayRow::from).collect())
-    }
+        rows.into_iter().map(DayRow::from).collect()
+    };
+    Ok(DayFile { rows, minutes })
 }
 
 fn read_rows<T>(reader: &SerializedFileReader<Bytes>) -> anyhow::Result<Vec<T>>
@@ -173,9 +201,13 @@ mod tests {
                 ..DayRow::default()
             },
         ];
-        assert_eq!(decode(encode(&rows).unwrap().into()).unwrap(), rows);
-        let none = decode(encode::<DayRow>(&[]).unwrap().into()).unwrap();
-        assert!(none.is_empty());
+        for minutes in [0, 60] {
+            let file = decode(encode(&rows, minutes).unwrap().into()).unwrap();
+            assert_eq!(file.rows, rows);
+            assert_eq!(file.minutes, minutes);
+        }
+        let none = decode(encode::<DayRow>(&[], 0).unwrap().into()).unwrap();
+        assert_eq!(none, DayFile::default());
     }
 
     #[test]
@@ -191,11 +223,12 @@ mod tests {
             requests: 12,
             bytes: 3_400,
         }];
-        let rows = decode(encode(&old).unwrap().into()).unwrap();
+        let DayFile { rows, minutes } = decode(encode(&old, 0).unwrap().into()).unwrap();
+        assert_eq!(minutes, 0);
         assert_eq!(rows, vec![DayRow::from(old[0].clone())]);
         assert_eq!((rows[0].area.as_str(), rows[0].requests), ("", 12));
         assert_eq!(rows[0].as_org, "Example AS");
-        let none = decode(encode::<DayRowWithoutArea>(&[]).unwrap().into()).unwrap();
-        assert!(none.is_empty());
+        let none = decode(encode::<DayRowWithoutArea>(&[], 0).unwrap().into()).unwrap();
+        assert_eq!(none, DayFile::default());
     }
 }

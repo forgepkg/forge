@@ -299,6 +299,29 @@ async fn requests_are_counted_by_day_repository_and_client() {
     .await;
     assert_eq!(refused["totals"]["requests"], 1, "{refused}");
 
+    // The last flush writes the day's whole file in the place of the minute's:
+    // the bucket holds the same requests.
+    let of = format!("/admin/traffic?range=today&instance={instance}&repository={name}");
+    let report = traffic
+        .flush_last(&TrafficSettings::default(), chrono::Utc::now())
+        .await;
+    assert_eq!(report.failures, 0, "{report:?}");
+    let keys: Vec<String> = traffic
+        .objects
+        .list("traffic/v1/days/")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|o| o.key)
+        .filter(|key| key.contains(&instance))
+        .collect();
+    assert!(
+        !keys.is_empty() && keys.iter().all(|k| !k.contains("/minutes/")),
+        "{keys:?}"
+    );
+    let (_, after) = admin(&srv, "GET", &of, None).await;
+    assert_eq!(after["totals"]["requests"], 3, "{after}");
+
     let (status, _) = admin(&srv, "GET", "/admin/traffic?range=2h", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     // Admins only.

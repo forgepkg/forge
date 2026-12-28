@@ -2,10 +2,18 @@
 //! instances or one, and where they came from.
 //!
 //! The files are found by listing the days of the range, read in parallel
-//! and folded into the sums one at a time, in the order of their days: a
-//! request never holds the rows of the whole range, and the client networks
-//! it sums are bounded ([`MAX_CLIENTS`], [`crate::distinct`]). They are cached decoded, keyed by their ETag, so a file
-//! rewritten since (today's) is read again.
+//! and folded into the sums an instance's day at a time, in the order of the
+//! days: a request never holds the rows of the whole range, and the client
+//! networks it sums are bounded ([`MAX_CLIENTS`], [`crate::distinct`]). They
+//! are cached decoded, keyed by their ETag, so a file rewritten since
+//! (today's) is read again.
+//!
+//! An instance's day is its day file and the minute files that one does not
+//! hold ([`crate::layout`]). What it holds is read from the day file itself,
+//! not told by the listing, which is older: a day file written since holds
+//! minute files the listing still has. The other way round, a day file from
+//! the cache can be older than a minute file already deleted; the day is
+//! listed again then.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -16,10 +24,10 @@ use serde::Serialize;
 
 use crate::distinct::{self, Distinct};
 use crate::geo::{is_internal, INTERNAL, INTERNAL_ASN, INTERNAL_ORG};
-use crate::layout::{day_prefix, instance_parts, parse_day_key, CONCURRENCY};
+use crate::layout::{day_prefix, instance_parts, parse_day_key, parse_minute_key, CONCURRENCY};
 use crate::objects::{Listed, Objects};
 use crate::record::OTHER;
-use crate::rows::{decode, DayRow};
+use crate::rows::{decode, DayFile, DayRow};
 
 /// The lists' lengths: repositories, autonomous systems, clients.
 pub const TOP: usize = 20;
@@ -33,6 +41,11 @@ const MAX_PATHS: usize = 5_000;
 const CLIENT_TOP: usize = 5;
 /// The rows the cache of decoded files holds.
 const CACHE_ROWS: u64 = 500_000;
+/// The minute files of an instance's day read at once.
+const MINUTES_AT_ONCE: usize = 4;
+/// How often an instance's day is listed again because a file was deleted
+/// since.
+const RELISTINGS: usize = 3;
 /// The longest range, in days.
 pub const MAX_DAYS: i64 = 400;
 /// The client networks a request sums at most. A range with more counts
@@ -43,17 +56,17 @@ pub const MAX_CLIENTS: usize = 20_000;
 
 const DAY: i64 = 86_400;
 
-/// Day files read back, decoded.
+/// Files read back, decoded.
 #[derive(Clone)]
-pub struct FileCache(moka::future::Cache<String, Arc<Vec<DayRow>>>);
+pub struct FileCache(moka::future::Cache<String, Arc<DayFile>>);
 
 impl FileCache {
     pub fn new() -> FileCache {
         FileCache(
             moka::future::Cache::builder()
                 .max_capacity(CACHE_ROWS)
-                .weigher(|_, rows: &Arc<Vec<DayRow>>| {
-                    u32::try_from(rows.len().max(1)).unwrap_or(u32::MAX)
+                .weigher(|_, file: &Arc<DayFile>| {
+                    u32::try_from(file.rows.len().max(1)).unwrap_or(u32::MAX)
                 })
                 .build(),
         )
@@ -404,7 +417,7 @@ impl<'f> Sum<'f> {
         }
     }
 
-    /// Fold the rows of a day file of `day`.
+    /// Fold the rows of a file of `day`.
     fn fold(&mut self, day: i64, rows: &[DayRow]) {
         self.close_before(day);
         for row in rows {
@@ -689,12 +702,21 @@ fn tally<'t>(tallies: &'t mut HashMap<String, Tally>, key: &str) -> &'t mut Tall
     tallies.get_mut(key).expect("just inserted")
 }
 
-/// The day files of the days `from` to `to` (Unix seconds, both included).
+/// The files of an instance's day, as listed.
+#[derive(Debug, Clone, Default)]
+struct InstanceDay {
+    day: Option<Listed>,
+    /// The minute files, by number.
+    minutes: BTreeMap<u32, Listed>,
+}
+
+/// The files of the days `from` to `to` (Unix seconds, both included), by day
+/// and instance.
 async fn files(
     objects: &dyn Objects,
     from: i64,
     to: i64,
-) -> anyhow::Result<Vec<(i64, String, Listed)>> {
+) -> anyhow::Result<BTreeMap<(i64, String), InstanceDay>> {
     let days: Vec<i64> = (0..)
         .map(|i| from + i * DAY)
         .take_while(|day| *day <= to)
@@ -704,14 +726,16 @@ async fn files(
         .buffered(CONCURRENCY)
         .try_collect()
         .await?;
-    Ok(listings
-        .into_iter()
-        .flatten()
-        .filter_map(|listed| {
-            let (day, instance) = parse_day_key(&listed.key)?;
-            Some((day, instance, listed))
-        })
-        .collect())
+    let mut files: BTreeMap<(i64, String), InstanceDay> = BTreeMap::new();
+    for listed in listings.into_iter().flatten() {
+        if let Some(of) = parse_day_key(&listed.key) {
+            files.entry(of).or_default().day = Some(listed);
+        } else if let Some((day, instance, number)) = parse_minute_key(&listed.key) {
+            let of = files.entry((day, instance)).or_default();
+            of.minutes.insert(number, listed);
+        }
+    }
+    Ok(files)
 }
 
 /// Name the internal networks among `rows`: files written before Forge 2.3
@@ -734,36 +758,78 @@ fn name_internal(rows: &mut [DayRow]) {
     }
 }
 
-/// The rows of the day file `listed`, from the cache when it holds this
-/// version.
+/// The file `listed`, from the cache when it holds this version; `None` when
+/// it was deleted since the listing.
 async fn read(
     objects: &dyn Objects,
     cache: &FileCache,
     listed: &Listed,
-) -> anyhow::Result<Arc<Vec<DayRow>>> {
+) -> anyhow::Result<Option<Arc<DayFile>>> {
     let cache_key = format!("{}#{}", listed.key, listed.etag.as_deref().unwrap_or(""));
     if let Some(hit) = cache.0.get(&cache_key).await {
-        return Ok(hit);
+        return Ok(Some(hit));
     }
     let Some(body) = objects.get(&listed.key).await? else {
-        // Deleted since the listing (pruned).
-        return Ok(Arc::new(Vec::new()));
+        return Ok(None);
     };
-    let mut rows = decode(body)?;
-    name_internal(&mut rows);
-    let rows = Arc::new(rows);
+    let mut file = decode(body)?;
+    name_internal(&mut file.rows);
+    let file = Arc::new(file);
     if listed.etag.is_some() {
-        cache.0.insert(cache_key, rows.clone()).await;
+        cache.0.insert(cache_key, file.clone()).await;
     }
-    Ok(rows)
+    Ok(Some(file))
+}
+
+/// The files that hold the requests of `instance`'s `day`, listed as `found`,
+/// each request in one of them.
+async fn read_day(
+    objects: &dyn Objects,
+    cache: &FileCache,
+    day: i64,
+    instance: String,
+    mut found: InstanceDay,
+) -> anyhow::Result<Vec<Arc<DayFile>>> {
+    let of = (day, instance);
+    let mut relistings = 0;
+    loop {
+        // The day file before the minute files: it says which of them count.
+        let mut files = Vec::new();
+        let mut deleted = false;
+        if let Some(listed) = &found.day {
+            match read(objects, cache, listed).await? {
+                Some(file) => files.push(file),
+                None => deleted = true,
+            }
+        }
+        let held = files.first().map_or(0, |file| file.minutes);
+        let later = std::mem::take(&mut found.minutes).split_off(&held.saturating_add(1));
+        let minutes: Vec<Option<Arc<DayFile>>> = stream::iter(later.into_values())
+            .map(|listed| async move { read(objects, cache, &listed).await })
+            .buffered(MINUTES_AT_ONCE)
+            .try_collect()
+            .await?;
+        deleted |= minutes.iter().any(Option::is_none);
+        files.extend(minutes.into_iter().flatten());
+        // Deleted since the listing: a newer day file holds them, or the day
+        // expired and is being pruned, which leaves what is still there.
+        if !deleted || relistings == RELISTINGS {
+            return Ok(files);
+        }
+        relistings += 1;
+        found = self::files(objects, day, day)
+            .await?
+            .remove(&of)
+            .unwrap_or_default();
+    }
 }
 
 /// The requests of the days `from` to `to` (both included) over
 /// `objects`' files, as `filter` narrows them.
 ///
-/// The files are read in the order of their days, [`CONCURRENCY`] at once,
-/// and each is folded into the sums as it comes: a request holds the rows
-/// of those files at most, never those of the whole range.
+/// The instances' days are read in the order of the days, [`CONCURRENCY`] at
+/// once, and each is folded into the sums as it comes: a request holds the
+/// rows of those at most, never those of the whole range.
 pub async fn overview(
     objects: &dyn Objects,
     cache: &FileCache,
@@ -778,20 +844,22 @@ pub async fn overview(
     };
     let (from_s, to_s) = (start(from), start(to));
     let found = files(objects, from_s, to_s).await?;
-    let instances: BTreeSet<String> = found.iter().map(|(_, i, _)| i.clone()).collect();
-    let wanted: Vec<(i64, Listed)> = found
+    let instances: BTreeSet<String> = found.keys().map(|(_, i)| i.clone()).collect();
+    let wanted: Vec<((i64, String), InstanceDay)> = found
         .into_iter()
-        .filter(|(_, i, _)| filter.instance.as_ref().is_none_or(|w| w == i))
-        .map(|(day, _, listed)| (day, listed))
+        .filter(|((_, i), _)| filter.instance.as_ref().is_none_or(|w| w == i))
         .collect();
     let mut read = stream::iter(wanted)
-        .map(|(day, listed)| async move {
-            Ok::<_, anyhow::Error>((day, read(objects, cache, &listed).await?))
+        .map(|((day, instance), found)| async move {
+            let files = read_day(objects, cache, day, instance, found).await?;
+            Ok::<_, anyhow::Error>((day, files))
         })
         .buffered(CONCURRENCY);
     let mut sum = Sum::new(from_s, to_s, filter, MAX_CLIENTS);
-    while let Some((day, rows)) = read.try_next().await? {
-        sum.fold(day, &rows);
+    while let Some((day, files)) = read.try_next().await? {
+        for file in files {
+            sum.fold(day, &file.rows);
+        }
     }
     let instances = instances.iter().map(|id| InstanceView::of(id)).collect();
     Ok(sum.finish(from, to, instances))
@@ -802,8 +870,7 @@ mod tests {
     use super::*;
     use crate::area::{Area, Outside};
     use crate::geo::{Geo, GeoKind};
-    use crate::layout::day_key;
-    use crate::layout::Flusher;
+    use crate::layout::{day_key, minute_key, Flusher};
     use crate::objects::MemoryObjects;
     use crate::record::{Event, Recorder};
     use crate::rows::encode;
@@ -811,7 +878,8 @@ mod tests {
     use crate::testing::{asn_db, country_db};
     use crate::TrafficSettings;
     use chrono::DateTime;
-    use std::collections::HashSet;
+    use std::collections::{HashSet, VecDeque};
+    use std::sync::Mutex;
 
     fn t(rfc3339: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(rfc3339).unwrap().to_utc()
@@ -883,7 +951,13 @@ mod tests {
             }
             let mut flusher = Flusher::new(objects.clone(), instance.into());
             flusher
-                .flush(recorder.drain(), &settings, &geo, t("2026-10-30T12:00:00Z"))
+                .flush(
+                    recorder.drain(),
+                    &settings,
+                    &geo,
+                    t("2026-10-30T12:00:00Z"),
+                    false,
+                )
                 .await;
         }
         objects
@@ -957,6 +1031,194 @@ mod tests {
         assert!(!all.estimated);
     }
 
+    /// An object store that asks for the requests of 2026-10-30 after every
+    /// write and delete, as somebody who looks then, or after a process that
+    /// died then, does.
+    struct Watched {
+        objects: Arc<MemoryObjects>,
+        cache: FileCache,
+        /// The requests counted after each write and delete.
+        seen: Mutex<Vec<u64>>,
+        /// What becomes of the next writes, in order; the others arrive.
+        next: Mutex<VecDeque<Write>>,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Write {
+        Arrives,
+        /// It does not, and is answered with an error.
+        IsLost,
+        /// It arrives, but is answered with an error all the same.
+        IsNotConfirmed,
+    }
+    use Write::{Arrives, IsLost, IsNotConfirmed};
+
+    impl Watched {
+        async fn look(&self) {
+            let day = d("2026-10-30");
+            let filter = Filter::default();
+            let of = |cache| overview(&*self.objects, cache, day, day, &filter);
+            // With what earlier looks left in the cache, and without.
+            let requests = of(&self.cache).await.unwrap().totals.requests;
+            let uncached = of(&FileCache::new()).await.unwrap().totals.requests;
+            assert_eq!(requests, uncached);
+            self.seen.lock().unwrap().push(requests);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Objects for Watched {
+        async fn put(&self, key: &str, body: Vec<u8>) -> anyhow::Result<()> {
+            let write = self.next.lock().unwrap().pop_front().unwrap_or(Arrives);
+            if write != IsLost {
+                self.objects.put(key, body).await?;
+            }
+            self.look().await;
+            anyhow::ensure!(write == Arrives, "timed out");
+            Ok(())
+        }
+        async fn get(&self, key: &str) -> anyhow::Result<Option<bytes::Bytes>> {
+            self.objects.get(key).await
+        }
+        async fn list(&self, prefix: &str) -> anyhow::Result<Vec<Listed>> {
+            self.objects.list(prefix).await
+        }
+        async fn list_dirs(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+            self.objects.list_dirs(prefix).await
+        }
+        async fn delete(&self, key: &str) -> anyhow::Result<()> {
+            self.objects.delete(key).await?;
+            self.look().await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn every_request_is_counted_once_whenever_somebody_looks() {
+        let watched = Arc::new(Watched {
+            objects: Arc::new(MemoryObjects::default()),
+            cache: FileCache::new(),
+            seen: Mutex::default(),
+            next: Mutex::default(),
+        });
+        let mut flusher = Flusher::new(watched.clone(), "a".into());
+        let recorder = Recorder::new();
+        recorder.set_enabled(true);
+        let geo = Geo::default();
+        let settings = TrafficSettings::default();
+        let (mut recorded, mut before) = (0, 0);
+        for (minute, writes) in [
+            (57, vec![]),
+            (58, vec![IsLost]),
+            (59, vec![IsNotConfirmed]),
+            // The hour is over: the minute file, then the day file.
+            (60, vec![]),
+            // The minute files it holds are deleted.
+            (61, vec![]),
+            // The next hour's day file takes three attempts.
+            (120, vec![Arrives, IsLost]),
+            (121, vec![Arrives, IsNotConfirmed]),
+            (122, vec![IsNotConfirmed]),
+            (123, vec![]),
+            (124, vec![]),
+            (125, vec![]),
+        ] {
+            let now = t("2026-10-30T10:00:02Z") + chrono::Duration::minutes(minute);
+            for _ in 0..=minute % 3 {
+                recorder.record(event("2026-10-30T10:30:00Z", "192.0.2.1", "npm"));
+                recorded += 1;
+            }
+            let failures = writes.iter().filter(|w| **w != Arrives).count();
+            *watched.next.lock().unwrap() = writes.into();
+            let report = flusher
+                .flush(recorder.drain(), &settings, &geo, now, minute == 125)
+                .await;
+            assert_eq!(report.failures, failures, "minute {minute}");
+            assert!(watched.next.lock().unwrap().is_empty(), "minute {minute}");
+            for requests in std::mem::take(&mut *watched.seen.lock().unwrap()) {
+                assert!(
+                    requests == recorded || requests == before,
+                    "minute {minute}: {requests} seen, {before} before, {recorded} now"
+                );
+                assert!(requests >= before, "minute {minute}: {requests}, {before}");
+                before = requests;
+            }
+            if failures == 0 {
+                assert_eq!(before, recorded, "minute {minute}");
+            }
+        }
+        assert_eq!(
+            watched.objects.keys(),
+            ["traffic/v1/days/2026-10-30/a.parquet"],
+            "the last flush leaves the day file alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_day_written_and_cleaned_up_since_its_listing_is_listed_again() {
+        let objects = MemoryObjects::default();
+        let rows = |requests| [row(0, "192.0.2.1", "npm", 0, requests)];
+        let put = async |key: String, requests, minutes| {
+            let body = encode(&rows(requests), minutes).unwrap();
+            objects.put(&key, body).await.unwrap();
+        };
+        put(day_key(FROM, "a"), 10, 2).await;
+        put(minute_key(FROM, "a", 2), 1_000, 0).await;
+        put(minute_key(FROM, "a", 3), 1, 0).await;
+        put(minute_key(FROM, "a", 4), 1, 0).await;
+        // An instance that was killed before it wrote a day file.
+        put(minute_key(FROM, "b", 1), 7, 0).await;
+        let cache = FileCache::new();
+        let of = (FROM, "a".to_string());
+        let mut listed = files(&objects, FROM, FROM).await.unwrap();
+        let listed_a = listed.remove(&of).unwrap();
+        let requests = async |found: &InstanceDay, cache: &FileCache| -> i64 {
+            read_day(&objects, cache, FROM, "a".into(), found.clone())
+                .await
+                .unwrap()
+                .iter()
+                .flat_map(|file| &file.rows)
+                .map(|row| row.requests)
+                .sum()
+        };
+        assert_eq!(requests(&listed_a, &cache).await, 12, "2 is held already");
+
+        put(day_key(FROM, "a"), 12, 4).await;
+        // The cache has the old day file, but not the minute files.
+        let day = listed_a.day.clone().unwrap();
+        let old_day = async || {
+            let cache = FileCache::new();
+            let old = DayFile {
+                rows: rows(10).to_vec(),
+                minutes: 2,
+            };
+            let key = format!("{}#{}", day.key, day.etag.as_deref().unwrap());
+            cache.0.insert(key, Arc::new(old)).await;
+            cache
+        };
+        for cache in [&FileCache::new(), &old_day().await] {
+            assert_eq!(requests(&listed_a, cache).await, 12, "not deleted yet");
+        }
+        for n in 2..=4 {
+            objects.delete(&minute_key(FROM, "a", n)).await.unwrap();
+        }
+        for cache in [&FileCache::new(), &old_day().await] {
+            assert_eq!(requests(&listed_a, cache).await, 12, "deleted");
+        }
+
+        let all = overview(
+            &objects,
+            &cache,
+            naive(FROM),
+            naive(FROM),
+            &Filter::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(all.totals.requests, 19);
+        assert_eq!(all.instances.len(), 2);
+    }
+
     #[tokio::test]
     async fn filters_narrow_every_list() {
         let objects = two_instances().await;
@@ -1027,7 +1289,7 @@ mod tests {
         ];
         let objects = MemoryObjects::default();
         objects
-            .put(&day_key(FROM, "a"), encode(&rows).unwrap())
+            .put(&day_key(FROM, "a"), encode(&rows, 0).unwrap())
             .await
             .unwrap();
         let day = naive(FROM);
@@ -1084,7 +1346,7 @@ mod tests {
         rows.extend((0..MAX_PATHS * 2).map(|n| asked("192.0.2.3", "ui", &format!("/{n}"), 200, 1)));
         let objects = MemoryObjects::default();
         objects
-            .put(&day_key(FROM, "a"), encode(&rows).unwrap())
+            .put(&day_key(FROM, "a"), encode(&rows, 0).unwrap())
             .await
             .unwrap();
         let day = naive(FROM);
@@ -1154,7 +1416,7 @@ mod tests {
         ];
         let objects = MemoryObjects::default();
         objects
-            .put(&day_key(FROM, "a"), encode(&rows).unwrap())
+            .put(&day_key(FROM, "a"), encode(&rows, 0).unwrap())
             .await
             .unwrap();
         let day = naive(FROM);
@@ -1330,7 +1592,7 @@ mod tests {
             let i = i64::try_from(i).unwrap();
             let instance = format!("web-{}_x_000{}", i % 4 / 2, i % 2);
             objects
-                .put(&day_key(rows[0].day, &instance), encode(rows).unwrap())
+                .put(&day_key(rows[0].day, &instance), encode(rows, 0).unwrap())
                 .await
                 .unwrap();
         }
