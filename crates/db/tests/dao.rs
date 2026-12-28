@@ -1276,6 +1276,47 @@ async fn user_and_token_round_trip() {
         .expect("touch"));
 }
 
+/// A trusted-header account's use is written at most once per interval, and
+/// the answer says how old the recorded time is, so a caller knows when the
+/// next write is due (#608).
+#[tokio::test]
+async fn recording_a_use_answers_the_age_of_the_recorded_time() {
+    let pool = pool().await;
+    let user = user_dao::insert_user(
+        &pool,
+        NewUser {
+            username: format!("lan-{}@example.com", unique()),
+            password_hash: None,
+            active: true,
+            auth_source: "upstream-basic".into(),
+            external_subject: None,
+        },
+    )
+    .await
+    .unwrap()
+    .id;
+    let touch = |id| user_dao::touch_last_authenticated(&pool, id, 60);
+    assert_eq!(touch(user).await.unwrap(), Some(0.0));
+
+    // Another instance wrote it 40 seconds ago: not written again.
+    let ago = |secs: f64| {
+        sqlx::query(
+            "UPDATE app_user SET last_auth_source_at = now() - make_interval(secs => $2) \
+             WHERE id = $1",
+        )
+        .bind(user)
+        .bind(secs)
+        .execute(&pool)
+    };
+    ago(40.0).await.unwrap();
+    let age = touch(user).await.unwrap().unwrap();
+    assert!((40.0..60.0).contains(&age), "{age}");
+    ago(61.0).await.unwrap();
+    assert_eq!(touch(user).await.unwrap(), Some(0.0));
+
+    assert_eq!(touch(i64::MAX).await.unwrap(), None, "no such account");
+}
+
 #[tokio::test]
 async fn upstream_basic_user_has_no_local_password() {
     let pool = pool().await;
