@@ -14,7 +14,7 @@
 //!   and proxy **package-delay** gating all come for free from
 //!   [`AppState::read_ops_for`] (the package detail's
 //!   [`AppState::cached_read_ops_for`]) +
-//!   [`RepoReadOps`](forge_core::repo::RepoReadOps) — the same ops the
+//!   [`RepoReadOps`] — the same ops the
 //!   repository dispatcher uses, so browse can never surface a version the
 //!   protocol would hide.
 //!
@@ -259,7 +259,7 @@ pub struct BrowseResult {
 ///
 /// Iterates every repository the principal may read (honoring
 /// `anonymous_read`), runs
-/// [`RepoReadOps::search`](forge_core::repo::RepoReadOps::search) on each, merges the hits,
+/// [`RepoReadOps::search`] on each, merges the hits,
 /// then sorts + paginates the merged set. A `repo` filter restricts to a single
 /// repository, which then pages in its backend. `total` is the sum of the
 /// backends' `total_hits` (already filtered by the caller's package selector).
@@ -573,7 +573,7 @@ async fn package_target(
 /// (#836).
 ///
 /// A proxy, and a group's proxy members, are read
-/// [cached only](forge_core::repo::proxy::ProxyRepo::cached_only): the request
+/// [cached only](ProxyRepo::cached_only): the request
 /// asks no upstream, whatever the age of what is cached, and a package the
 /// proxy holds nothing of is not found (and not discovered by looking). The
 /// detail says when the upstream last listed the package (`cached_at`). Once
