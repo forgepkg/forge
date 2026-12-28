@@ -637,6 +637,58 @@ pub async fn paths_under(
     .await
 }
 
+/// A page of the files whose path contains `q` (any case; empty: every file)
+/// and ends in `suffix`, by path, and how many there are.
+pub async fn search_files(
+    pool: &PgPool,
+    repository_id: i64,
+    q: &str,
+    suffix: &str,
+    skip: i64,
+    take: i64,
+) -> sqlx::Result<(i64, Vec<FoundFile>)> {
+    let q = q.to_lowercase();
+    let total = sqlx::query_scalar!(
+        r#"
+        SELECT count(*) AS "count!" FROM raw_file
+        WHERE repository_id = $1 AND ($2 = '' OR strpos(lower(path), $2) > 0)
+          AND right(path, length($3)) = $3
+        "#,
+        repository_id,
+        q,
+        suffix,
+    )
+    .fetch_one(pool)
+    .await?;
+    let files = sqlx::query_as!(
+        FoundFile,
+        r#"
+        SELECT path, size, created_at, last_downloaded_at FROM raw_file
+        WHERE repository_id = $1 AND ($2 = '' OR strpos(lower(path), $2) > 0)
+          AND right(path, length($3)) = $3
+        ORDER BY path
+        OFFSET $4 LIMIT $5
+        "#,
+        repository_id,
+        q,
+        suffix,
+        skip,
+        take,
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok((total, files))
+}
+
+/// A file [`search_files`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundFile {
+    pub path: String,
+    pub size: i64,
+    pub created_at: DateTime<Utc>,
+    pub last_downloaded_at: Option<DateTime<Utc>>,
+}
+
 // ── Retention ───────────────────────────────────────────────────────────────
 
 /// A file, for retention.

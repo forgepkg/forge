@@ -1475,7 +1475,10 @@ impl GroupRepo {
                 tracing::warn!(member = %leaf.name, error = %e, "group search: enriching member hits failed; serving them without metadata");
             }
             for (position, hit) in positions.into_iter().zip(batch) {
-                hits[position] = hit;
+                hits[position] = SearchHit {
+                    member: Some(leaf.id),
+                    ..hit
+                };
             }
         }
         hits

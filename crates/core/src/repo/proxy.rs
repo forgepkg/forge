@@ -4200,6 +4200,7 @@ impl ProxyRepo {
                 nuspec_bytes: None,
                 manifest_summary: hit.summary,
                 total_downloads: hit.total_downloads,
+                member: None,
             });
         }
         // The upstream's total counts the packages the caller's filter hides

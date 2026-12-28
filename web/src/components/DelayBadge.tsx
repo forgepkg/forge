@@ -68,13 +68,14 @@ export function DelayBadge({
   )
 }
 
-/** Compact "in 2h 5m" / "soon" rendering of a future timestamp. */
+/** Compact "in 5d" / "in 2h 5m" / "soon" rendering of a future timestamp. */
 function formatEta(iso: string): string {
   const ms = new Date(iso).getTime() - Date.now()
   if (Number.isNaN(ms) || ms <= 0) return 'soon'
   const mins = Math.round(ms / 60_000)
   if (mins < 60) return `in ${mins}m`
   const hours = Math.floor(mins / 60)
+  if (hours >= 48) return `in ${Math.round(hours / 24)}d`
   const rem = mins % 60
   return rem ? `in ${hours}h ${rem}m` : `in ${hours}h`
 }

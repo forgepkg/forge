@@ -361,6 +361,9 @@ pub struct SearchHit {
     pub manifest_summary: Option<serde_json::Value>,
     /// Download count across all versions, when tracked.
     pub total_downloads: Option<i64>,
+    /// Through a group, the id of the member the hit comes from: the first,
+    /// by priority, that serves the package. The caller may read it.
+    pub member: Option<i64>,
 }
 
 /// A parsed NuGet search query.

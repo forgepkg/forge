@@ -261,6 +261,20 @@ pub async fn group_members(pool: &PgPool, group_id: i64) -> sqlx::Result<Vec<(Re
         .collect())
 }
 
+/// Every group's direct members, as `(group id, member id)`, a group's by
+/// `priority` descending as [`group_members`] orders them.
+pub async fn all_group_members(pool: &PgPool) -> sqlx::Result<Vec<(i64, i64)>> {
+    let rows = sqlx::query!(
+        "SELECT group_id, member_id FROM group_member ORDER BY group_id, priority DESC"
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.group_id, row.member_id))
+        .collect())
+}
+
 /// The memberships of a group, as [`group_members`] orders them, with each
 /// one's owner flag and package patterns.
 pub async fn group_memberships(pool: &PgPool, group_id: i64) -> sqlx::Result<Vec<GroupMembership>> {

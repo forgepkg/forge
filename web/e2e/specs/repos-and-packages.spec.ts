@@ -1,6 +1,8 @@
 import { expect, test } from '@playwright/test'
 
 import {
+  adminBasic,
+  createRepo,
   facts,
   openFromRail,
   pushNupkg,
@@ -99,8 +101,74 @@ test('a pushed package appears in the repo folder view and in package detail', a
   await pkgLink.click()
   await expect(page).toHaveURL(/\/packages\//)
   await expect(page.getByText(/Sample\.Lib/).first()).toBeVisible()
-  // The pushed version (normalized 1.2.3) is listed.
-  await expect(page.getByText('1.2.3').first()).toBeVisible()
+  // The pushed version is listed as published (1.2.3 normalized).
+  await expect(
+    page.getByRole('table', { name: 'Versions of Sample.Lib' }).getByRole('button', {
+      name: '1.02.3',
+    }),
+  ).toBeVisible()
   // A dependency from the nuspec is rendered.
   await expect(page.getByText(/Newtonsoft\.Json/).first()).toBeVisible()
+})
+
+test('the repository screen says what it lists, and how to connect, also on a phone', async ({
+  page,
+}) => {
+  await signInSession(page)
+  const suffix = Date.now()
+  const hosted = `viewh${suffix}`
+  const proxy = `viewp${suffix}`
+  const group = `viewg${suffix}`
+  const upstream = facts().upstreamIndexUrl
+  for (const body of [
+    { name: hosted, kind: 'hosted' },
+    { name: proxy, kind: 'proxy', remote_url: upstream },
+    { name: group, kind: 'group' },
+  ]) {
+    expect((await createRepo(body)).status).toBe(201)
+  }
+  for (const [member, priority] of [
+    [hosted, 20],
+    [proxy, 10],
+  ] as const) {
+    const res = await fetch(`${facts().baseUrl}/admin/repositories/${group}/members`, {
+      method: 'POST',
+      headers: { authorization: adminBasic(), 'content-type': 'application/json' },
+      body: JSON.stringify({ member, priority }),
+    })
+    expect(res.status).toBe(201)
+  }
+
+  await page.setViewportSize({ width: 375, height: 812 })
+  const fits = async () =>
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth),
+    ).toBeLessThanOrEqual(0)
+
+  // An empty proxy explains itself, and finds a package by its name upstream.
+  await page.goto(`/repos/${proxy}`)
+  await expect(page.getByText('Nothing cached yet')).toBeVisible()
+  await expect(page.getByText(upstream)).toBeVisible()
+  await fits()
+  await page.getByLabel('Search packages').fill('Sample.Lib')
+  await page.getByRole('button', { name: 'Look up “Sample.Lib” upstream' }).click()
+  await expect(page).toHaveURL(new RegExp(`/packages/${proxy}/sample\\.lib`))
+  await expect(page.getByRole('table', { name: /^Versions of/ })).toBeVisible()
+  await fits()
+
+  // The group lists its members in order, and the package with its member.
+  await page.goto(`/repos/${group}`)
+  const members = page.getByRole('list', { name: 'Members, in the order they are asked' })
+  await expect(members.getByRole('link')).toHaveText([hosted, proxy])
+  const row = page.getByRole('row').filter({ hasText: /sample\.lib/i })
+  await expect(row.getByRole('link', { name: proxy })).toBeVisible()
+  await fits()
+
+  // The client commands are a tab of their own, with a URL.
+  await page.getByRole('tab', { name: 'Connect' }).click()
+  await expect(page).toHaveURL(/view=connect/)
+  await expect(page.getByRole('button', { name: 'Copy add-source command' })).toBeVisible()
+  await fits()
+  await page.goto('/')
+  await fits()
 })

@@ -36,6 +36,9 @@ const repos = [
     kind: 'hosted',
     online: true,
     format: format!,
+    ...(format === 'docker'
+      ? { registry: 'forge.example.com', pull_prefix: `forge.example.com/${name}` }
+      : {}),
     url: `https://forge.example.com/repository/${name}`,
   }),
 )
@@ -51,6 +54,8 @@ function packages(repo: string): BrowseResult {
         original_id: `${repo}.package`,
         latest_version: '1.0.0',
         listed: true,
+      versions: 1,
+      stored_versions: 1,
       },
     ],
   }
@@ -211,7 +216,9 @@ describe.each(WAYS)('from one repository to another through $way', ({ open, move
   it("shows neither the previous repository's images nor its pull prefix", async () => {
     const router = await open('docker-a', 'docker-b')
     await screen.findByRole('link', { name: /docker-a\/app/ })
+    await userEvent.click(screen.getByRole('tab', { name: 'Connect' }))
     expect(document.body).toHaveTextContent('docker pull forge.example.com/docker-a/')
+    await userEvent.click(screen.getByRole('tab', { name: 'Images' }))
 
     dropCache(router, 'docker-b')
     hold('docker-b')
@@ -223,6 +230,7 @@ describe.each(WAYS)('from one repository to another through $way', ({ open, move
 
     await release('docker-b')
     expect(await screen.findByRole('link', { name: /docker-b\/app/ })).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('tab', { name: 'Connect' }))
     expect(document.body).toHaveTextContent('docker pull forge.example.com/docker-b/')
   })
 

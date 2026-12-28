@@ -190,7 +190,9 @@ of the repository, with SHA-512.
 The web UI browses a repository by distribution, component and
 architecture: its `Release` (date, components, architectures) and, for a
 hosted repository, the packages of each component and architecture, each
-linking to its page.
+linking to its page. For a proxy it lists the `.deb` files the proxy has
+cached (`GET /browse/cached-files?repo=<name>&suffix=.deb`), unless the
+caller's package selector limits them to some packages.
 
 ## Signing keys
 

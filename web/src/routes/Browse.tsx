@@ -1,5 +1,7 @@
 import { createFileRoute, Link, useNavigate } from '@tanstack/react-router'
 
+import type { BrowseRepo } from '~/api/packages'
+import { upstreamHost } from '~/lib/repositories'
 import { useBrowseRepos } from '~/queries/useBrowseRepos'
 import { ErrorState } from '~/components/ErrorState'
 import { EmptyState } from '~/components/EmptyState'
@@ -11,6 +13,7 @@ import {
   Page,
   PageHeader,
   Panel,
+  SearchField,
   SegmentedControl,
   Skeleton,
   StatusBadge,
@@ -25,16 +28,18 @@ import {
   formatLabel,
 } from '~/components/ui'
 
-/** The browse root's URL state: an optional format filter. */
+/** The browse root's URL state: an optional format filter and name search. */
 interface BrowseSearch {
   format?: string
+  q?: string
 }
 
 export const Route = createFileRoute('/_app/')({
-  validateSearch: (search: Record<string, unknown>): BrowseSearch =>
-    typeof search.format === 'string' && search.format.length > 0
-      ? { format: search.format }
-      : {},
+  validateSearch: (search: Record<string, unknown>): BrowseSearch => ({
+    format:
+      typeof search.format === 'string' && search.format.length > 0 ? search.format : undefined,
+    q: typeof search.q === 'string' && search.q.length > 0 ? search.q : undefined,
+  }),
   component: Browse,
 })
 
@@ -42,18 +47,23 @@ export const Route = createFileRoute('/_app/')({
  * Browse root: the repositories the signed-in user may read, rendered as the
  * top level of the folder view (repository → packages → versions, or for a
  * docker repository: repository → images → tags). Each row shows the kind and
- * the format; with repositories of several formats, a filter keeps one
- * format's (in the URL, so it is shareable). Search is per repository and
- * lives on the repository screen, not here. An offline repository carries an
+ * the format, and what is behind it: a proxy's upstream (administrators see
+ * it) or a group's members. With repositories of several formats, a filter
+ * keeps one format's, and with many, a search keeps those with the text in
+ * their name (both in the URL, so shareable). Packages are searched per
+ * repository, on the repository screen. An offline repository carries an
  * "offline" badge.
  */
 function Browse() {
   const repos = useBrowseRepos()
-  const { format } = Route.useSearch()
+  const { format, q = '' } = Route.useSearch()
   const navigate = useNavigate({ from: Route.fullPath })
   const all = repos.data ?? []
   const formats = [...new Set([...all.map((r) => r.format), ...(format ? [format] : [])])].sort()
-  const shown = all.filter((r) => !format || r.format === format)
+  const shown = all.filter(
+    (r) =>
+      (!format || r.format === format) && r.name.toLowerCase().includes(q.trim().toLowerCase()),
+  )
 
   return (
     <Page>
@@ -77,35 +87,55 @@ function Browse() {
         </EmptyState>
       ) : (
         <Panel title="Repositories" count={shown.length} flush>
-          {formats.length > 1 && (
+          {(formats.length > 1 || all.length > 10) && (
             <Toolbar>
-              <SegmentedControl
-                label="Filter by format"
-                value={format ?? ''}
-                onChange={(f) => void navigate({ search: f ? { format: f } : {} })}
-                items={[
-                  { id: '', label: 'All', count: all.length },
-                  ...formats.map((f) => ({
-                    id: f,
-                    label: formatLabel(f),
-                    count: all.filter((r) => r.format === f).length,
-                  })),
-                ]}
-              />
+              {(all.length > 10 || q !== '') && (
+                <SearchField
+                  label="Search repositories"
+                  placeholder="Search repositories…"
+                  value={q}
+                  onChange={(next) =>
+                    void navigate({
+                      search: (prev) => ({ ...prev, q: next || undefined }),
+                      replace: true,
+                    })
+                  }
+                  className="min-w-0 flex-[1_1_220px]"
+                />
+              )}
+              {formats.length > 1 && (
+                <SegmentedControl
+                  label="Filter by format"
+                  value={format ?? ''}
+                  onChange={(f) =>
+                    void navigate({ search: (prev) => ({ ...prev, format: f || undefined }) })
+                  }
+                  items={[
+                    { id: '', label: 'All', count: all.length },
+                    ...formats.map((f) => ({
+                      id: f,
+                      label: formatLabel(f),
+                      count: all.filter((r) => r.format === f).length,
+                    })),
+                  ]}
+                />
+              )}
             </Toolbar>
           )}
           {shown.length === 0 ? (
             <EmptyState
-              title={`No ${formatLabel(format ?? '')} repositories`}
+              title={format && q === '' ? `No ${formatLabel(format)} repositories` : 'No repositories found'}
               bordered={false}
             >
-              None of the repositories you may read has this format.
+              {q !== ''
+                ? `None of the repositories you may read here has “${q}” in its name.`
+                : 'None of the repositories you may read has this format.'}
             </EmptyState>
           ) : (
-            <Table caption="Repositories you can read">
+            <Table caption="Repositories you can read" stack>
               <TableHead>
                 <TableHeader>Repository</TableHeader>
-                <TableHeader width="120px">Kind</TableHeader>
+                <TableHeader width="260px">Kind</TableHeader>
                 <TableHeader width="120px">Format</TableHeader>
                 <TableHeader width="140px">Status</TableHeader>
               </TableHead>
@@ -125,7 +155,10 @@ function Browse() {
                       </CellStack>
                     </TableCell>
                     <TableCell>
-                      <KindBadge kind={repo.kind} />
+                      <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                        <KindBadge kind={repo.kind} />
+                        <span className="min-w-0 break-all text-[13px]">{behind(repo)}</span>
+                      </span>
                     </TableCell>
                     <TableCell>
                       <FormatTag format={repo.format} />
@@ -136,7 +169,7 @@ function Browse() {
                           tone="neutral"
                           title={
                             repo.kind === 'proxy'
-                              ? 'Offline: shows only the packages Forge has cached'
+                              ? 'Offline: serves only what Forge has cached'
                               : 'Offline for maintenance'
                           }
                         >
@@ -155,4 +188,11 @@ function Browse() {
       )}
     </Page>
   )
+}
+
+/** What is behind a repository, next to its kind; nothing for a hosted one. */
+function behind(repo: BrowseRepo): string | null {
+  if (repo.kind === 'proxy') return repo.upstream ? `of ${upstreamHost(repo.upstream)}` : null
+  if (repo.kind !== 'group' || !repo.members) return null
+  return repo.members.length === 0 ? 'no members you may read' : `of ${repo.members.join(', ')}`
 }

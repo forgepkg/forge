@@ -1,12 +1,11 @@
 import { useState } from 'react'
-import { createFileRoute, useNavigate } from '@tanstack/react-router'
+import { createFileRoute, Link, useNavigate } from '@tanstack/react-router'
 
 import { ApiError } from '~/lib/httpClient'
 import {
   delaySourceLabel,
   isRepositoryOffline,
   showsCache,
-  unknownDependencies,
   type AppliedDelay,
   type DetailVersion,
   type PackageDetail,
@@ -38,14 +37,22 @@ import {
   Page,
   PageHeader,
   Panel,
-  SelectField,
   Skeleton,
   TextareaField,
   formatIcon,
   useToast,
 } from '~/components/ui'
 
+/** The version the page shows the install commands and dependencies of. */
+interface PackageDetailSearch {
+  version?: string
+}
+
 export const Route = createFileRoute('/_app/packages/$repo/$id')({
+  validateSearch: (search: Record<string, unknown>): PackageDetailSearch => ({
+    version:
+      typeof search.version === 'string' && search.version !== '' ? search.version : undefined,
+  }),
   component: PackageDetailRoute,
 })
 
@@ -56,7 +63,8 @@ function PackageDetailRoute() {
 
 /**
  * Package-detail view: versions with per-version metadata + delay/retention
- * badges, and dependency groups per version; the package's tags (npm's
+ * badges, and for the one selected (`?version=`, else the latest) its install
+ * commands and dependency groups; the package's tags (npm's
  * dist-tags), deprecations and README when its format has them. Loading /
  * empty / not-found / repository-offline / error states are all handled.
  * Reachable by any reader.
@@ -67,6 +75,7 @@ function PackageDetailRoute() {
  */
 function PackageDetailPage() {
   const { repo, id } = Route.useParams()
+  const { version: asked } = Route.useSearch()
   const navigate = useNavigate()
   const me = useMe()
   const detail = usePackageDetail(repo, id)
@@ -144,11 +153,13 @@ function PackageDetailPage() {
 
   const pkg = detail.data
   if (!pkg) return null
-  const hasDependencies = Object.keys(pkg.dependency_groups_by_version).length > 0
-  const unknown = unknownDependencies(pkg)
   const npm = format === 'npm'
   const tags = pkg.tags ?? {}
   const latest = tags.latest
+  const selected =
+    pkg.versions.find((v) => v.version === asked || v.version_original === asked) ??
+    defaultVersion(pkg.versions, latest)
+  const dependencies = selected && pkg.dependency_groups_by_version[selected.version]
 
   return (
     <Page>
@@ -193,13 +204,12 @@ function PackageDetailPage() {
       <Columns
         aside={
           <>
-            {pkg.versions.length > 0 && format && (
+            {selected && format && (
               <InstallPanel
                 format={format}
                 repo={pkg.repo}
                 id={pkg.original_id}
-                versions={pkg.versions}
-                latest={latest}
+                version={selected.version_original}
               />
             )}
             <Panel title="Details">
@@ -247,8 +257,8 @@ function PackageDetailPage() {
           flush
           description={
             npm
-              ? 'A deprecated version still installs; npm warns about it with the message shown on its badge.'
-              : 'Unlisted versions stay restorable but are hidden from search and from floating version ranges.'
+              ? 'Newest first. Pick one for its install command and dependencies. A deprecated version still installs, with a warning.'
+              : 'Newest first. Pick one for its install command and dependencies. An unlisted version still restores, but searches and floating ranges skip it.'
           }
         >
           {pkg.versions.length === 0 ? (
@@ -257,6 +267,16 @@ function PackageDetailPage() {
             <VersionTable
               versions={pkg.versions}
               repoKind={pkg.repo_kind}
+              selected={selected?.version ?? ''}
+              onSelect={(version) =>
+                void navigate({
+                  to: '/packages/$repo/$id',
+                  params: { repo, id },
+                  search: { version },
+                  replace: true,
+                  resetScroll: false,
+                })
+              }
               caption={`Versions of ${pkg.original_id}`}
               onDelete={
                 me.data?.is_admin && pkg.repo_kind === 'hosted' && format !== 'docker'
@@ -300,37 +320,35 @@ function PackageDetailPage() {
           </Panel>
         )}
 
-        <Panel
-          title="Dependencies"
-          flush
-          description={
-            npm
-              ? 'Per version, as its package.json declares them: dependencies, optional and peer dependencies.'
-              : 'Per version and target framework, as declared in the package.'
-          }
-        >
-          {hasDependencies ? (
-            <DependencyGroups
-              repo={pkg.repo}
-              byVersion={pkg.dependency_groups_by_version}
-              caption={`Dependencies of ${pkg.original_id}`}
-              npm={npm}
-            />
-          ) : (
-            <EmptyState title="No dependency information" icon="Layers" bordered={false}>
-              {unknown > 0
-                ? 'Forge has not cached the metadata of these versions, so their dependencies are unknown.'
-                : 'No dependency information available.'}
-            </EmptyState>
-          )}
-          {hasDependencies && unknown > 0 && (
-            <p className="m-0 px-4 py-3 text-ink-muted">
-              {unknown === 1 ? '1 version is' : `${unknown} versions are`} not listed here: Forge
-              has not cached {unknown === 1 ? 'its' : 'their'} metadata, so{' '}
-              {unknown === 1 ? 'its' : 'their'} dependencies are unknown.
-            </p>
-          )}
-        </Panel>
+        {selected && (
+          <Panel
+            title="Dependencies"
+            flush
+            description={
+              <>
+                Of <Code>{selected.version_original}</Code>, as{' '}
+                {npm ? 'its package.json declares them.' : 'declared in the package.'}
+              </>
+            }
+          >
+            {dependencies === undefined ? (
+              <EmptyState title="Dependencies unknown" icon="Layers" bordered={false}>
+                {selected.delay_status === 'delayed_until'
+                  ? 'Forge reads a version’s metadata once its package delay is over.'
+                  : 'Forge has not cached the metadata of this version.'}
+              </EmptyState>
+            ) : dependencies.length === 0 ? (
+              <EmptyState title="No dependencies" icon="Layers" bordered={false} />
+            ) : (
+              <DependencyGroups
+                repo={pkg.repo}
+                groups={dependencies}
+                caption={`Dependencies of ${pkg.original_id} ${selected.version_original}`}
+                npm={npm}
+              />
+            )}
+          </Panel>
+        )}
       </Columns>
       <Dialog
         open={pendingDelete !== null}
@@ -529,71 +547,66 @@ function describeDelay(delay: AppliedDelay): string {
  * one before a prerelease (as `dotnet add package` without `--version`
  * picks), else the last one. The detail API lists the versions oldest first.
  */
-function defaultVersion(versions: DetailVersion[], latest?: string): string {
+function defaultVersion(versions: DetailVersion[], latest?: string): DetailVersion | undefined {
   const tagged = latest ? versions.find((v) => v.version === latest) : undefined
-  if (tagged) return tagged.version_original
+  if (tagged) return tagged
   const ready = versions.filter((v) => v.listed && v.delay_status !== 'delayed_until')
   const stable = ready.filter((v) => !v.version_original.includes('-'))
-  return (stable.at(-1) ?? ready.at(-1) ?? versions.at(-1))?.version_original ?? ''
+  return stable.at(-1) ?? ready.at(-1) ?? versions.at(-1)
 }
 
 /**
- * The install commands of one version, for the formats Forge knows a client
- * command of (NuGet, npm). The source or registry is added once per machine
- * with the repository's Connect commands.
+ * The install commands of the selected version, for the formats Forge knows a
+ * client command of (NuGet, npm). The source or registry is added once per
+ * machine with the repository's Connect commands.
  */
 function InstallPanel({
   format,
   repo,
   id,
-  versions,
-  latest,
+  version,
 }: {
   format: string
   repo: string
   id: string
-  versions: DetailVersion[]
-  /** npm: the version the `latest` dist-tag names. */
-  latest?: string
+  version: string
 }) {
-  const [version, setVersion] = useState(() => defaultVersion(versions, latest))
-  const selectedVersion = versions.some((v) => v.version_original === version)
-    ? version
-    : defaultVersion(versions, latest)
   if (format !== 'nuget' && format !== 'npm') return null
+  const connect = (
+    <Link to="/repos/$repo" params={{ repo }} search={{ view: 'connect' }} className="fg-link">
+      Connect
+    </Link>
+  )
   return (
     <Panel
       title="Install"
       description={
-        format === 'npm'
-          ? `Point your client at the ${repo} registry once; see Connect on the repository.`
-          : `Add the ${repo} source once per machine; see Connect on the repository.`
+        format === 'npm' ? (
+          <>
+            Point your client at the {repo} registry once: {connect}.
+          </>
+        ) : (
+          <>
+            Add the {repo} source once per machine: {connect}.
+          </>
+        )
       }
     >
-      {versions.length > 1 && (
-        <SelectField label="Version" value={selectedVersion} onChange={(e) => setVersion(e.target.value)}>
-          {versions.map((v) => (
-            <option key={v.version} value={v.version_original}>
-              {v.version_original}
-            </option>
-          ))}
-        </SelectField>
-      )}
       {format === 'npm' ? (
-        npmInstallCommands(id, selectedVersion).map((snippet) => (
+        npmInstallCommands(id, version).map((snippet) => (
           <CommandSnippet key={snippet.label} {...snippet} />
         ))
       ) : (
         <>
           <CommandSnippet
             label="dotnet CLI"
-            command={`dotnet add package ${id} --version ${selectedVersion}`}
+            command={`dotnet add package ${id} --version ${version}`}
             copyLabel="Copy add-package command"
           />
           <CodeBlock
             title="PackageReference"
             copyLabel="Copy PackageReference"
-            code={`<PackageReference\n  Include="${id}"\n  Version="${selectedVersion}" />`}
+            code={`<PackageReference\n  Include="${id}"\n  Version="${version}" />`}
             placeholders={[]}
           />
         </>

@@ -62,6 +62,13 @@ export interface BrowseRepo {
    * or the repository's own host). Absent for every other repository.
    */
   pull_prefix?: string
+  /** A proxy's upstream URL; only administrators are told. */
+  upstream?: string
+  /**
+   * A group's direct members the user may read, by name, in the order they are
+   * asked; one they may not read is left out. Absent for the other kinds.
+   */
+  members?: string[]
   /** The settings of its format's own (apt's `distribution`). */
   options?: Record<string, string>
 }
@@ -93,6 +100,23 @@ export interface BrowseItem {
   latest_version: string
   /** Whether the latest version is listed. */
   listed: boolean
+  /** The latest version's description, when its cached manifest has one. */
+  description?: string
+  /** How many versions the search finds of it. */
+  versions: number
+  /**
+   * How many versions are stored here: published, or downloaded once through
+   * a proxy, whose other versions Forge knows from the upstream's listing.
+   */
+  stored_versions: number
+  /** When the last of them was stored. */
+  stored_at?: string
+  /** When a proxy's upstream last listed the package's versions. */
+  cached_at?: string
+  /** Through a group: the member the row is from. */
+  source?: string
+  /** The kind of `source`. */
+  source_kind?: string
 }
 
 /** `GET /browse/packages` response (paginated). */
@@ -106,6 +130,8 @@ export interface BrowseResult {
    * user may read): their packages are missing here. Absent when all answered.
    */
   failed?: string[]
+  /** Of a proxy: when its upstream last answered for any package. */
+  upstream_answered_at?: string
 }
 
 /** Proxy package-delay status of a version on the detail view. */
@@ -138,6 +164,8 @@ export interface DetailVersion {
   delay_released_at?: string | null
   /** Retention status — reserved; always `null`. */
   retention_status: string | null
+  /** Through a group: the member the version is served from. */
+  source?: string
 }
 
 /** Where a proxy package's delay comes from (`DelaySource`). */
@@ -182,11 +210,12 @@ export interface PackageDetail {
   repo_kind: string
   id: string
   original_id: string
+  /** Ascending by version. */
   versions: DetailVersion[]
   /**
    * Dependency groups keyed by normalized version string: an empty list for a
    * version without dependencies, no entry for one whose metadata Forge does
-   * not hold ({@link unknownDependencies}).
+   * not hold.
    */
   dependency_groups_by_version: Record<string, DetailDependencyGroup[]>
   /** The package's tags (npm's dist-tags), tag → version; absent when none. */
@@ -231,18 +260,6 @@ export function showsCache(kind: string | undefined): boolean {
   return kind === 'proxy' || kind === 'group'
 }
 
-/**
- * How many of a package's versions Forge lists without knowing their
- * dependencies: a proxy's whose metadata it has not cached. A version still
- * inside the package delay is not counted, its metadata is not looked for.
- */
-export function unknownDependencies(pkg: PackageDetail): number {
-  return pkg.versions.filter(
-    (v) =>
-      v.delay_status !== 'delayed_until' && !(v.version in pkg.dependency_groups_by_version),
-  ).length
-}
-
 /** Search parameters for the browse list (mirrors `BrowseQuery`). */
 export interface SearchParams {
   /** Free-text query (matches package id substrings). Empty matches all. */
@@ -268,6 +285,8 @@ export const pkgKeys = {
     ['packages', 'search', normalizeSearchKey(params)] as const,
   detail: (repo: string, id: string) =>
     ['packages', 'detail', repo, id] as const,
+  files: (repo: string, q: string, skip: number) =>
+    ['packages', 'files', repo, q, skip] as const,
 }
 
 /** Stable, serializable key fragment for a search (defaults applied). */
@@ -308,6 +327,43 @@ export function fetchPackages(
       prerelease: params.prerelease || undefined,
       skip: params.skip || undefined,
       take: params.take || undefined,
+    },
+    signal,
+  })
+}
+
+/** One upstream file an apt proxy keeps (`GET /browse/cached-files` item). */
+export interface CachedPackageFile {
+  path: string
+  size: number
+  /** When Forge first fetched it. */
+  cached_at: string
+  last_downloaded_at: string | null
+}
+
+/** `GET /browse/cached-files` response (paginated). */
+export interface CachedPackageFiles {
+  total: number
+  items: CachedPackageFile[]
+  /** The user may read only some of the packages, so no file is listed. */
+  restricted?: boolean
+}
+
+/**
+ * The files a proxy keeps of an upstream whose packages the package search
+ * does not know: an apt proxy's `.deb` files.
+ */
+export function fetchCachedPackageFiles(
+  params: { repo: string; q: string; suffix: string; skip: number; take: number },
+  signal?: AbortSignal,
+): Promise<CachedPackageFiles> {
+  return httpClient.get<CachedPackageFiles>('/browse/cached-files', {
+    query: {
+      repo: params.repo,
+      q: params.q || undefined,
+      suffix: params.suffix,
+      skip: params.skip || undefined,
+      take: params.take,
     },
     signal,
   })

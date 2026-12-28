@@ -703,3 +703,55 @@ where
     .await?;
     Ok(res.rows_affected() > 0)
 }
+
+/// What a repository holds of one package, for a row of the web UI's list
+/// ([`package_facts`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PackageFacts {
+    /// How many of its versions are stored: published to a hosted
+    /// repository, or downloaded once through a proxy.
+    pub stored_versions: i64,
+    /// When the last of them was stored.
+    pub stored_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// When a proxy's upstream last listed the package's versions.
+    pub listed_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// The [`PackageFacts`] of each `(repository, name)` pair, given as two lists
+/// of one length, in their order.
+pub async fn package_facts(
+    pool: &PgPool,
+    repository_ids: &[i64],
+    names: &[String],
+) -> sqlx::Result<Vec<PackageFacts>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query!(
+        r#"
+        SELECT c.stored_versions AS "stored_versions!", c.stored_at AS "stored_at?",
+               l.listed_at AS "listed_at?"
+        FROM unnest($1::bigint[], $2::text[]) WITH ORDINALITY AS k(repository_id, name, ord)
+        CROSS JOIN LATERAL (
+            SELECT count(*) AS stored_versions, max(c.created_at) AS stored_at
+            FROM component c
+            WHERE c.repository_id = k.repository_id AND c.name = k.name
+        ) c
+        LEFT JOIN proxy_package_listing l
+          ON l.repository_id = k.repository_id AND l.name = k.name
+        ORDER BY k.ord
+        "#,
+        repository_ids,
+        names,
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| PackageFacts {
+            stored_versions: row.stored_versions,
+            stored_at: row.stored_at,
+            listed_at: row.listed_at,
+        })
+        .collect())
+}

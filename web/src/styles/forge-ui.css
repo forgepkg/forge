@@ -339,6 +339,20 @@
   .fg-table td.is-lead { color: var(--ink); }
   .fg-table .is-right { text-align: right; }
   .fg-table .is-nowrap { white-space: nowrap; }
+  /* A table that turns into blocks on a phone (Table stack): the lead cell on
+     its own line, the others after their labels. */
+  @media (max-width: 639px) {
+    .fg-table--stack, .fg-table--stack tbody { display: block; }
+    .fg-table--stack thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+    .fg-table--stack tr { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; padding: 12px var(--space-4); border-bottom: 1px solid var(--line); }
+    .fg-table--stack tbody tr:last-child { border-bottom: 0; }
+    .fg-table--stack td, .fg-table--stack td:first-child, .fg-table--stack td:last-child { display: inline-flex; align-items: center; gap: 6px; height: auto; min-width: 0; padding: 0; border: 0; text-align: left; }
+    .fg-table--stack tbody tr.is-selected { background: var(--heat-soft); }
+    .fg-table--stack tbody tr.is-selected td, .fg-table--stack tbody tr:hover td { background: none; }
+    .fg-table--stack td.is-lead { flex: 1 1 100%; }
+    .fg-table--stack td:empty { display: none; }
+    .fg-table--stack td[data-label]::before { content: attr(data-label); color: var(--ink-muted); font-size: 12px; line-height: 16px; }
+  }
   .fg-table--dense td { height: 36px; padding-top: 4px; padding-bottom: 4px; }
   .fg-cell-badges { display: inline-flex; flex-wrap: wrap; gap: 6px; vertical-align: middle; }
   .fg-chip { padding: 1px 6px; border-radius: var(--radius-xs); background: var(--surface-sunken); color: var(--ink-muted); font-family: var(--font-mono); font-size: 12px; line-height: 18px; white-space: nowrap; }
@@ -392,6 +406,10 @@
   .fg-cols { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--space-6); }
   .fg-cols-main { display: flex; flex: 999 1 560px; flex-direction: column; gap: var(--space-6); min-width: 0; }
   .fg-cols-side { display: flex; flex: 1 1 340px; flex-direction: column; gap: var(--space-6); min-width: 0; }
+  .fg-members { display: flex; flex-wrap: wrap; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
+  .fg-member { display: inline-flex; align-items: center; gap: 8px; min-width: 0; padding: 5px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); font-size: 13px; line-height: 20px; }
+  .fg-member-order { color: var(--ink-muted); font-variant-numeric: tabular-nums; }
+  .fg-list-note { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin: 0; padding: 12px var(--space-5); border-top: 1px solid var(--line); color: var(--ink-muted); }
   .fg-stats { display: flex; flex-wrap: wrap; gap: var(--space-4); }
   .fg-stats > * { flex: 1 1 200px; min-width: 0; }
   .fg-fieldrow { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--space-4); }
@@ -452,6 +470,9 @@
   .fg-chart-tip-value { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
   .fg-chart-tip-label { color: var(--ink-muted); }
   .fg-chart-key { display: inline-block; width: 12px; height: 2px; margin-right: 6px; border-radius: 1px; background: var(--chart-series); vertical-align: middle; }
+  .fg-toolbar { min-width: 0; }
+  .fg-toolbar > .fg-seg { min-width: 0; max-width: 100%; overflow-x: auto; }
+  .fg-panel--flush > .fg-panel-body { grid-template-columns: minmax(0, 1fr); }
   .fg-filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); min-width: 0; }
   .fg-filters > .fg-seg { max-width: 100%; overflow-x: auto; }
 
