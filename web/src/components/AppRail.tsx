@@ -2,8 +2,7 @@ import { useSyncExternalStore } from 'react'
 import { Link } from '@tanstack/react-router'
 import clsx from 'clsx'
 
-import type { BrowseRepo } from '~/api/packages'
-import { Avatar, Icon, Logo, Menu, formatLabel, type IconName } from '~/components/ui'
+import { Avatar, Icon, Logo, Menu, type IconName } from '~/components/ui'
 import { getTheme, onThemeChange, resolveTheme, setTheme, THEMES } from '~/lib/theme'
 
 interface RailLink {
@@ -32,53 +31,50 @@ const ADMINISTRATION: RailLink[] = [
   { label: 'System', to: '/manage/system', icon: 'Database' },
 ]
 
+/** The screens reached from Browse: `/repos/x`, `/packages/x/…`, `/images/x/…`. */
+const BROWSE_SCREENS = /^\/(?:repos|packages|images)\//
+
 /**
  * The rail item the location belongs to: the longest `to` the path is or
- * starts with (Settings on `/manage/settings`, Email on its sub-page),
- * Browse only on `/` itself.
+ * starts with (Settings on `/manage/settings`, Email on its sub-page). Browse
+ * is where repositories are found, so it is also the one of the screens below
+ * it: a repository, a package, an image.
  */
 function currentLink(pathname: string, links: RailLink[]): string | undefined {
   let best: string | undefined
   for (const { to } of links) {
     const hit =
-      to === '/' ? pathname === '/' : pathname === to || pathname.startsWith(`${to}/`)
+      to === '/'
+        ? pathname === '/' || BROWSE_SCREENS.test(pathname)
+        : pathname === to || pathname.startsWith(`${to}/`)
     if (hit && (!best || to.length > best.length)) best = to
   }
   return best
 }
 
-/** The repository a browse location shows (`/repos/x`, `/packages/x/…`, `/images/x/…`). */
-function currentRepo(pathname: string): string | undefined {
-  const m = /^\/(?:repos|packages|images)\/([^/]+)/.exec(pathname)
-  return m ? decodeURIComponent(m[1]) : undefined
-}
-
 /**
  * The navigation rail: the lockup, the places (Browse, Your tokens),
- * Administration for admins, the repositories the user can read with their
- * kind dot and format, and the signed-in user with the theme switch and Sign
- * out. On phones it is the drawer behind the top bar's menu button
- * (`AppLayout`), with a close button of its own.
+ * Administration for admins, and the signed-in user with the theme switch and
+ * Sign out. It lists no repositories: Browse does (#833). On phones it is the
+ * drawer behind the top bar's menu button (`AppLayout`), with a close button of
+ * its own.
  */
 export function AppRail({
   pathname,
   isAdmin,
   username,
-  repos,
   onSignOut,
   onClose,
 }: {
   pathname: string
   isAdmin: boolean
   username: string | null
-  repos: BrowseRepo[]
   onSignOut: () => void
   /** Closes the phone drawer. */
   onClose: () => void
 }) {
   const links = isAdmin ? [...PLACES, ...ADMINISTRATION] : PLACES
   const current = currentLink(pathname, links)
-  const repo = currentRepo(pathname)
 
   return (
     <nav className="fg-rail" aria-label="Main">
@@ -99,33 +95,6 @@ export function AppRail({
         <RailSection links={PLACES} current={current} />
         {isAdmin && (
           <RailSection title="Administration" links={ADMINISTRATION} current={current} />
-        )}
-        {repos.length > 0 && (
-          <div className="fg-rail-section">
-            <div className="fg-rail-title">Repositories</div>
-            <ul className="fg-rail-list">
-              {repos.map((r) => (
-                <li key={r.name}>
-                  <Link
-                    to="/repos/$repo"
-                    params={{ repo: r.name }}
-                    className={clsx('fg-rail-item', repo === r.name && 'is-current')}
-                    aria-current={repo === r.name ? 'page' : undefined}
-                  >
-                    <span
-                      className={`fg-rail-kind fg-rail-kind--${r.kind}`}
-                      aria-hidden="true"
-                    />
-                    <span className="fg-rail-label">
-                      {r.name}
-                      <span className="fg-sr">{`, ${r.kind}`}</span>
-                    </span>
-                    <span className="fg-rail-meta">{formatLabel(r.format)}</span>
-                  </Link>
-                </li>
-              ))}
-            </ul>
-          </div>
         )}
       </div>
       {username && (
@@ -168,6 +137,9 @@ function RailSection({
           <li key={l.to}>
             <Link
               to={l.to}
+              // Exact: the router marks a parent's link (Overview on every
+              // admin screen) as current too, over our own aria-current.
+              activeOptions={{ exact: true }}
               className={clsx('fg-rail-item', current === l.to && 'is-current')}
               aria-current={current === l.to ? 'page' : undefined}
             >

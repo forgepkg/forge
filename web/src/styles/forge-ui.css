@@ -216,11 +216,6 @@
   .fg-rail-item.is-current { background: var(--rail-raised); font-weight: 600; }
   .fg-rail-item.is-current .fg-icon { color: var(--rail-heat); }
   .fg-rail-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .fg-rail-meta { color: var(--rail-muted); font-size: 11px; line-height: 16px; }
-  .fg-rail-kind { flex: none; width: 8px; height: 8px; margin: 0 4px; border-radius: var(--radius-full); }
-  .fg-rail-kind--hosted { background: var(--rail-hosted); }
-  .fg-rail-kind--proxy { background: var(--rail-proxy); }
-  .fg-rail-kind--group { background: var(--rail-group); }
   .fg-rail-user { display: flex; align-items: center; gap: 10px; margin-top: auto; padding: 12px 2px 0 4px; border-top: 1px solid var(--rail-line); }
   .fg-rail .fg-avatar { background: var(--rail-raised); border-color: var(--rail-line); color: var(--rail-ink); }
   .fg-rail-who { display: grid; flex: 1; min-width: 0; }

@@ -140,16 +140,18 @@ async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Res
 
 type Router = Awaited<ReturnType<typeof renderApp>>
 
-/** The two ways from one repository's screen straight to another's. */
+/**
+ * The two ways from one repository's screen straight to another's. No page
+ * links there since the rail lists no repositories (#833), but the router may
+ * be sent there.
+ */
 const WAYS = [
   {
-    way: 'a link',
+    way: 'a navigation',
     open: (from: string, _to: string) => renderApp(`/repos/${from}`),
-    move: async (_router: Router, to: string) => {
-      const link = screen
-        .getAllByRole('link')
-        .find((a) => a.getAttribute('href') === `/repos/${to}`)!
-      await userEvent.click(link)
+    move: async (router: Router, to: string) => {
+      // Not awaited: the next screen may have to wait for its data.
+      act(() => void router.navigate({ to: '/repos/$repo', params: { repo: to } }))
     },
   },
   {
