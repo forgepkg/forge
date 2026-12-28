@@ -161,7 +161,7 @@ use tracing::Instrument;
 
 use crate::authz::PackageFilter;
 use crate::format::Format;
-use crate::net::budget::Held;
+use crate::net::budget::Share;
 use crate::net::origins::{named_origins, UpstreamOrigins};
 use crate::net::upstream::{
     status_is_unavailable, Origin, RequestClass, Revalidated, UpstreamAuth, UpstreamError,
@@ -390,8 +390,8 @@ mod base64_body {
 /// Nothing waits here for bytes of this budget: a reservation is had at
 /// once or the fetch fails ([`Self::over`]), so a conversation never holds
 /// a part of it while it waits for the rest. Bytes come back only when a
-/// fetch fails after it reserved, or lets its document go
-/// ([`ProxyRepo::fetch_held`]).
+/// fetch fails after it reserved; a conversation that lets its documents go
+/// ([`ProxyRepo::converse`]) starts again with a budget of its own.
 ///
 /// Beside the document itself, reading one takes its encoding for the local
 /// cache, 4/3 of its size, until it is cached. A conversation encodes at
@@ -557,10 +557,6 @@ impl Drop for Reserved {
 /// was reading it for both, had no budget left for
 /// ([`ProxyRepo::fetch`]).
 const FETCH_ATTEMPTS: usize = 3;
-
-/// What a conversation holds for a document it keeps: its bytes in the
-/// conversation's own budget, and in the instance's.
-type Kept = (Reserved, Held);
 
 /// A document read through its stored copy ([`ProxyRepo::fetch_stored`]):
 /// as cached, how long the local cache may keep it, and its bytes in the
@@ -935,6 +931,18 @@ impl ProxyRepo {
     /// memory (and the conversation's later fetches are not sent), and the
     /// format is told so, as of any failed fetch.
     ///
+    /// They are held in the instance's budget too
+    /// ([`DocumentBudget`](crate::net::budget::DocumentBudget),
+    /// `proxy.max_metadata_memory_bytes`). When a round's do not fit, the
+    /// conversation lets go of every document it has, waits up to the
+    /// metadata timeout for room for all of them at once, and starts again
+    /// from its first round, which reads them from the local cache or the
+    /// stored copy (unless they expired meanwhile). Holding nothing while it
+    /// waits, it keeps no other conversation waiting (#770); starting again,
+    /// its format never sees a document read again beside the ones an older
+    /// copy of it led to. When the room does not come free, it fails as an
+    /// unavailable upstream does, and the request answers 503.
+    ///
     /// Only the origins the upstream points at are reached
     /// ([`UpstreamOrigins`]): the `remote_url`'s, those `index` recorded, and
     /// those the documents fetched in earlier rounds name. A fetch anywhere
@@ -954,23 +962,29 @@ impl ProxyRepo {
             index: index.map(PersistedIndex::index),
             options: repo.format_options(),
         };
-        let mut origins = UpstreamOrigins::new(
-            &remote.url,
-            index
-                .and_then(|index| index.named_origins.clone())
-                .unwrap_or_default(),
-        );
+        let first_origins = || {
+            UpstreamOrigins::new(
+                &remote.url,
+                index
+                    .and_then(|index| index.named_origins.clone())
+                    .unwrap_or_default(),
+            )
+        };
+        let mut origins = first_origins();
         let mut fetched: Vec<api::FetchResult> = Vec::new();
         // A fetch found the upstream unavailable, or refusing the proxy: the
         // format's failed answer is then the upstream's outage or refusal,
         // not a fault of the proxy.
         let mut trouble = Trouble::None;
         // The bytes of the bodies in `fetched` and of those being read.
-        let budget = ConversationBudget::new(
-            self.http.config().max_metadata_bytes,
-            self.format.id(),
-            &repo.name,
-        );
+        let new_budget = || {
+            ConversationBudget::new(
+                self.http.config().max_metadata_bytes,
+                self.format.id(),
+                &repo.name,
+            )
+        };
+        let mut budget = new_budget();
         let mut reserved: Vec<Reserved> = Vec::new();
         // A search's pages and an import's walk of the upstream are
         // documents of the client's query or the walk's offset, read once:
@@ -983,18 +997,23 @@ impl ProxyRepo {
         // given back when the conversation ends. They go into the format's
         // task with the documents: a request dropped while the format reads
         // them gives them back once it is done, not before.
-        let mut holds: Vec<Held> = Vec::new();
-        for _ in 0..MAX_UPSTREAM_ROUNDS {
+        let mut share = Share::new(self.http.document_budget());
+        let mut rounds = 0;
+        // How often the conversation waited for room: at most once for each
+        // round, unless its documents grow from one reading to the next.
+        let mut waits = 0;
+        while rounds < MAX_UPSTREAM_ROUNDS {
+            rounds += 1;
             let format = self.format.clone();
             let (asked, round) = (remote.clone(), op.clone());
             let (step, back, kept) = tokio::task::spawn_blocking(move || {
                 let step = format.upstream(&asked, &round, &fetched);
-                (step, fetched, holds)
+                (step, fetched, share)
             })
             .await
             .map_err(|e| RepoError::Storage(format!("upstream protocol: {e}")))?;
             fetched = back;
-            holds = kept;
+            share = kept;
             let wanted = match step
                 .map_err(|e| RepoError::Storage(format!("upstream protocol: {e}")))?
             {
@@ -1053,11 +1072,12 @@ impl ProxyRepo {
             }
             // Each fetch is judged by the origins known when the round
             // starts; what its document names counts from the next round.
-            let results: Vec<(api::FetchResult, Vec<Origin>, Trouble, Option<Kept>)> =
+            let taking = std::sync::Mutex::new(share);
+            let mut results: Vec<(api::FetchResult, Vec<Origin>, Trouble, Option<Reserved>)> =
                 futures_util::stream::iter(wanted)
                     .map(|fetch| {
                         let permitted = origins.permits(&fetch.url);
-                        let budget = &budget;
+                        let (budget, taking) = (&budget, &taking);
                         async move {
                             let (outcome, named, down, kept) = if !permitted {
                                 (
@@ -1076,7 +1096,7 @@ impl ProxyRepo {
                                     None,
                                 )
                             } else {
-                                self.fetch_held(repo, &fetch, keep, budget).await
+                                self.fetch_held(repo, &fetch, keep, budget, taking).await
                             };
                             let result = api::FetchResult {
                                 fetch,
@@ -1090,14 +1110,55 @@ impl ProxyRepo {
                     .buffered(FETCH_CONCURRENCY)
                     .collect()
                     .await;
+            share = taking.into_inner().unwrap_or_else(|e| e.into_inner());
+            if let Some(url) = results
+                .iter()
+                .find(|(result, .., kept)| {
+                    kept.is_some() && !matches!(result.outcome, api::Fetched::Found(_))
+                })
+                .map(|(result, ..)| result.fetch.url.clone())
+            {
+                // A document found no room: let go of all of them, and of
+                // their share, before waiting.
+                let (bytes, only_refused) = (share.bytes(), share.is_empty());
+                if !only_refused {
+                    fetched.clear();
+                    results.clear();
+                }
+                for (.., kept) in &mut results {
+                    *kept = None;
+                }
+                reserved.clear();
+                budget = new_budget();
+                let documents = self.http.document_budget();
+                share = Share::new(documents);
+                waits += 1;
+                let room = if waits <= MAX_UPSTREAM_ROUNDS {
+                    let wait = self.http.config().metadata_timeout;
+                    Share::with_room(documents, bytes, wait).await
+                } else {
+                    None
+                };
+                if let Some(room) = room {
+                    share = room;
+                    fetched.clear();
+                    origins = first_origins();
+                    trouble = Trouble::None;
+                    rounds = 0;
+                    continue;
+                }
+                tracing::warn!(format = %self.format.id(), repo = %repo.name, %url, budget = documents.bytes(), "the upstream documents being read hold all of proxy.max_metadata_memory_bytes; not read");
+                if !only_refused {
+                    return Err(RepoError::Upstream(self.no_room(&url)));
+                }
+                // It had no document but those refused: the format is told
+                // they failed, and may ask for a smaller one instead.
+            }
             for (result, named, down, kept) in results {
                 origins.extend(named);
                 fetched.push(result);
                 trouble = trouble.max(down);
-                if let Some((bytes, hold)) = kept {
-                    reserved.push(bytes);
-                    holds.push(hold);
-                }
+                reserved.extend(kept);
             }
         }
         Err(RepoError::Storage(format!(
@@ -1105,66 +1166,39 @@ impl ProxyRepo {
         )))
     }
 
-    /// [`Self::fetch`], with the document's bytes held in the instance's
-    /// budget ([`DocumentBudget`](crate::net::budget::DocumentBudget),
-    /// `proxy.max_metadata_memory_bytes`). When they are not free, the
-    /// document is let go while the conversation waits for them, up to the
-    /// metadata timeout, then read again (from the local cache, or the
-    /// stored copy, unless it expired meanwhile): a waiting conversation
-    /// holds no document. When
-    /// they do not come free, the fetch fails as an unavailable upstream
-    /// does, and the request answers 503.
+    /// [`Self::fetch`], with the document's bytes taken into the
+    /// conversation's `share` of the instance's budget. A document that
+    /// finds no room there is let go: the fetch fails as an unavailable
+    /// upstream does, but comes with its bytes still [`Reserved`], by which
+    /// [`Self::converse`] knows to wait for room. (Reserved, they keep the
+    /// round's other fetches within what the conversation can keep once it
+    /// has the room.)
     async fn fetch_held(
         &self,
         repo: &Repository,
         fetch: &api::Fetch,
         keep: bool,
         conversation: &ConversationBudget,
-    ) -> (api::Fetched, Vec<Origin>, Trouble, Option<Kept>) {
-        let budget = self.http.document_budget();
+        share: &std::sync::Mutex<Share>,
+    ) -> (api::Fetched, Vec<Origin>, Trouble, Option<Reserved>) {
         let (outcome, named, down, reserved) = self.fetch(repo, fetch, keep, conversation).await;
-        let (size, reserved) = match (&outcome, reserved) {
-            (api::Fetched::Found(body), Some(reserved)) => (body.len() as u64, reserved),
-            _ => return (outcome, named, down, None),
-        };
-        if let Some(hold) = budget.try_hold(size) {
-            return (outcome, named, down, Some((reserved, hold)));
-        }
-        // Let go for its conversation too: read again, it reserves its
-        // bytes again.
-        drop((outcome, reserved));
-        let Some(mut hold) = budget.hold(size, self.http.config().metadata_timeout).await else {
-            tracing::warn!(format = %self.format.id(), repo = %repo.name, url = %fetch.url, budget = budget.bytes(), "the upstream documents being read hold all of proxy.max_metadata_memory_bytes; not read");
-            let reason = format!(
-                "{}: not read, the upstream documents being read hold all of \
-                 proxy.max_metadata_memory_bytes ({} bytes)",
-                fetch.url,
-                budget.bytes()
-            );
-            return (
-                api::Fetched::Failed(reason),
-                Vec::new(),
-                Trouble::Unavailable,
-                None,
-            );
-        };
-        let (outcome, named, down, reserved) = self.fetch(repo, fetch, keep, conversation).await;
-        // Read again after it expired, it may have grown: hold the rest too
-        // when it is free, else read it anyway.
         if let api::Fetched::Found(body) = &outcome {
-            if let Some(more) = (body.len() as u64)
-                .checked_sub(size)
-                .filter(|more| *more > 0)
-                .and_then(|more| budget.try_hold(more))
-            {
-                hold.merge(more);
+            let mut share = share.lock().unwrap_or_else(|e| e.into_inner());
+            if !share.take(body.len() as u64) {
+                let refused = api::Fetched::Failed(self.no_room(&fetch.url));
+                return (refused, Vec::new(), Trouble::Unavailable, reserved);
             }
         }
-        (
-            outcome,
-            named,
-            down,
-            reserved.map(|reserved| (reserved, hold)),
+        (outcome, named, down, reserved)
+    }
+
+    /// Why the document at `url` was not read: the instance's budget had no
+    /// room for it.
+    fn no_room(&self, url: &str) -> String {
+        format!(
+            "{url}: not read, the upstream documents being read hold all of \
+             proxy.max_metadata_memory_bytes ({} bytes)",
+            self.http.document_budget().bytes()
         )
     }
 
