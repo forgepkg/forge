@@ -168,7 +168,7 @@ describe('RawBrowse', () => {
     )
 
     await user.click(within(details).getByRole('button', { name: 'Delete…' }))
-    const confirm = screen.getByRole('dialog', { name: 'Delete pdfium linux.tgz?' })
+    const confirm = screen.getByRole('dialog', { name: 'Delete pdfium linux.tgz from binaries?' })
     await user.click(within(confirm).getByRole('button', { name: 'Delete file' }))
     await waitFor(() =>
       expect(
@@ -204,7 +204,7 @@ describe('RawBrowse', () => {
     await screen.findByRole('table', { name: 'Contents of binaries/pdfium/' })
     expect(screen.queryByRole('form', { name: 'Upload files' })).toBeNull()
     await user.click(screen.getByRole('button', { name: 'Delete this directory…' }))
-    const confirm = screen.getByRole('dialog', { name: 'Delete pdfium/?' })
+    const confirm = screen.getByRole('dialog', { name: 'Delete pdfium/ from binaries?' })
     await user.click(within(confirm).getByRole('button', { name: 'Delete directory' }))
     await waitFor(() => expect(router.state.location.search).toEqual({}))
     const del = calls.find((c) => c.method === 'DELETE')
