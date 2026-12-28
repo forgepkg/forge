@@ -54,6 +54,13 @@ api https://forge.example.com/admin/repositories/npm-all/members -d '{"member": 
 Most teams point their clients at the group: it serves the internal packages
 and the public ones, takes publishes (into its writable member) and audits.
 
+The writable member is a hosted npm repository that is also a member of the
+group: without one, the group refuses publishes and other changes (`405`). A
+new group may name it before it is added, as above; an existing group only
+names one of its members (`400` otherwise), and the member cannot be removed
+from the group (`409`) until another is named or the setting is cleared
+(`"writable_member": null`).
+
 ## Connecting a client
 
 A repository's page in the web UI shows its registry URL and these lines,

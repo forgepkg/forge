@@ -341,6 +341,82 @@ async fn unlist_and_relist() {
     );
 }
 
+/// A NuGet group routes no push, unlist or relist (404: only a hosted
+/// repository offers `PackagePublish`), whatever its `writable_member`: one
+/// that was never a member, is one, or no longer is (#714). Nothing is
+/// stored or changed in that repository.
+#[tokio::test]
+async fn a_group_changes_nothing_in_its_writable_repository() {
+    use reqwest::Method;
+
+    let srv = common::start().await;
+    let (u, p) = srv.admin_basic();
+    let key = srv.admin_token().await;
+    let repo = hosted_repo(&srv).await;
+    let group = format!("nugrp{}", unique());
+    let admin = |path: String, body: Value| {
+        srv.client()
+            .post(format!("{}/admin/repositories{path}", srv.base_url))
+            .basic_auth(&u, Some(&p))
+            .json(&body)
+            .send()
+    };
+    let created = admin(
+        String::new(),
+        json!({"name": group, "kind": "group", "writable_member": repo}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let id = format!("Group.Push{}", unique());
+    let lower = id.to_lowercase();
+    let package = |version: &str| multipart_body(b"", &common::make_nupkg(&id, version));
+    let resp = push(&srv, &repo, package("1.0.0").into()).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    for state in ["never added", "a member", "removed"] {
+        match state {
+            "a member" => {
+                let added = admin(
+                    format!("/{group}/members"),
+                    json!({"member": repo, "priority": 10}),
+                )
+                .await
+                .unwrap();
+                assert_eq!(added.status(), StatusCode::CREATED);
+            }
+            // Past the admin API, which refuses to remove a writable member.
+            "removed" => {
+                let removed = sqlx::query(
+                    "DELETE FROM group_member gm USING repository g \
+                     WHERE g.id = gm.group_id AND g.name = $1",
+                )
+                .bind(&group)
+                .execute(&srv.pool)
+                .await
+                .unwrap();
+                assert_eq!(removed.rows_affected(), 1);
+            }
+            _ => {}
+        }
+        let resp = push(&srv, &group, package("1.1.0").into()).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{state}");
+        for method in [Method::DELETE, Method::POST] {
+            assert_eq!(
+                change(&srv, &key, method, &group, &id, "1.0.0").await,
+                StatusCode::NOT_FOUND,
+                "{state}"
+            );
+        }
+        assert_eq!(
+            versions(&srv, &repo, &lower).await,
+            (StatusCode::OK, json!({"versions": ["1.0.0"]})),
+            "{state}"
+        );
+        assert_eq!(listed(&srv, &repo, &lower).await, json!(true), "{state}");
+    }
+}
+
 /// A path answers a method it does not take with 405 and its `Allow`
 /// header; an unknown path is a 404.
 #[tokio::test]

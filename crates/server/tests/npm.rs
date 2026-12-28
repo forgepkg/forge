@@ -1711,6 +1711,182 @@ async fn a_group_merges_and_keeps_internal_scopes_internal() {
     assert_eq!(resp.status(), 404);
 }
 
+/// The refusal of a change through a group without a writable member.
+const NO_WRITABLE_MEMBER: &str =
+    "this group takes no changes: its administrator can name a writable member";
+
+/// The changes an npm client makes through `npm`'s group (a publish of `pkg`
+/// `version`, and a deprecation, dist-tag changes and an unpublish of what
+/// it has) are refused as for a group without a writable member.
+async fn assert_group_takes_no_changes(npm: &Npm, version: &str) {
+    use reqwest::Method;
+    let refused = |what: &'static str, resp: reqwest::Response| async move {
+        assert_eq!(resp.status(), 405, "{what}");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body, json!({ "error": NO_WRITABLE_MEMBER }), "{what}");
+    };
+    refused("publish", npm.publish("pkg", version, &["latest"]).await).await;
+    let mut doc = publish_body("pkg", "1.0.0", &tgz("pkg", "1.0.0"), &["latest"]);
+    doc.as_object_mut().unwrap().remove("_attachments");
+    doc["versions"]["1.0.0"]["deprecated"] = json!("old");
+    let req = |method, path| npm.req(method, path);
+    for (what, request) in [
+        ("deprecate", req(Method::PUT, "pkg").json(&doc)),
+        (
+            "dist-tag add",
+            req(Method::PUT, "-/package/pkg/dist-tags/next").json(&json!("1.0.0")),
+        ),
+        (
+            "dist-tag rm",
+            req(Method::DELETE, "-/package/pkg/dist-tags/stable"),
+        ),
+        ("unpublish", req(Method::DELETE, "pkg/-rev/1-x")),
+    ] {
+        refused(what, request.send().await.unwrap()).await;
+    }
+}
+
+/// A group whose `writable_member` was never one of its members (#714)
+/// takes no changes, and nothing is stored in that repository. Named when
+/// the group is created, the repository can still be added afterwards; an
+/// update names a member only.
+#[tokio::test]
+async fn a_group_takes_no_changes_into_a_repository_never_added_to_it() {
+    let srv = common::start().await;
+    let n = unique();
+    let (a, b, group) = (format!("a{n}"), format!("b{n}"), format!("all{n}"));
+    for repo in [&a, &b] {
+        create(
+            &srv,
+            json!({"name": repo, "kind": "hosted", "format": "npm"}),
+        )
+        .await;
+    }
+    create(
+        &srv,
+        json!({"name": group, "kind": "group", "format": "npm", "writable_member": b}),
+    )
+    .await;
+    add_member(&srv, &group, &a, 10).await;
+
+    let token = srv.admin_token().await;
+    let npm = Npm::new(&srv, &group, Some(token.clone()));
+    let direct = Npm::new(&srv, &b, Some(token.clone()));
+    // The group serves the package from its member, so an unpublish finds it.
+    let member = Npm::new(&srv, &a, Some(token));
+    let resp = member.publish("pkg", "1.0.0", &["latest"]).await;
+    assert_eq!(resp.status(), 201);
+    assert_group_takes_no_changes(&npm, "1.1.0").await;
+    assert_eq!(direct.packument("pkg", true).await.0, 404);
+
+    // An update cannot name it either while it is no member.
+    let path = format!("/admin/repositories/{group}");
+    let name_writable = |member: Value| {
+        admin(
+            &srv,
+            reqwest::Method::PUT,
+            &path,
+            json!({ "writable_member": member }),
+        )
+    };
+    assert_eq!(name_writable(Value::Null).await.status(), 200);
+    let resp = name_writable(json!(b)).await;
+    assert_eq!(resp.status(), 400);
+    let text = resp.text().await.unwrap();
+    assert!(text.contains("must be a member of the group"), "{text}");
+    assert_eq!(name_writable(json!(a)).await.status(), 200);
+
+    // Once it is a member, it can be named, and publishes land in it.
+    add_member(&srv, &group, &b, 5).await;
+    assert_eq!(name_writable(json!(b)).await.status(), 200);
+    let resp = npm.publish("pkg", "1.1.0", &["latest"]).await;
+    assert_eq!(resp.status(), 201);
+    let served = npm.ok_packument("pkg", true).await;
+    assert!(served["versions"]["1.1.0"].is_object(), "{served}");
+    direct.ok_packument("pkg", true).await;
+}
+
+/// A repository named writable when the group is created and added as a
+/// member afterwards takes the group's publishes (#714).
+#[tokio::test]
+async fn a_writable_member_named_before_it_is_added_takes_publishes() {
+    let srv = common::start().await;
+    let n = unique();
+    let (hosted, group) = (format!("hosted{n}"), format!("all{n}"));
+    create(
+        &srv,
+        json!({"name": hosted, "kind": "hosted", "format": "npm"}),
+    )
+    .await;
+    let view = create(
+        &srv,
+        json!({"name": group, "kind": "group", "format": "npm", "writable_member": hosted}),
+    )
+    .await;
+    assert_eq!(view["writable_member"], hosted.as_str());
+    add_member(&srv, &group, &hosted, 10).await;
+    let npm = Npm::new(&srv, &group, Some(srv.admin_token().await));
+    assert_eq!(npm.publish("pkg", "1.0.0", &["latest"]).await.status(), 201);
+    npm.ok_packument("pkg", true).await;
+}
+
+/// A writable member that is no longer a member (#714), as an instance from
+/// before its removal was refused may have it: the group takes no changes,
+/// and the repository's packages stay as they are.
+#[tokio::test]
+async fn a_group_takes_no_changes_into_a_repository_removed_from_it() {
+    let srv = common::start().await;
+    let n = unique();
+    let (a, b, group) = (format!("a{n}"), format!("b{n}"), format!("all{n}"));
+    for repo in [&a, &b] {
+        create(
+            &srv,
+            json!({"name": repo, "kind": "hosted", "format": "npm"}),
+        )
+        .await;
+    }
+    create(
+        &srv,
+        json!({"name": group, "kind": "group", "format": "npm", "writable_member": b}),
+    )
+    .await;
+    add_member(&srv, &group, &a, 10).await;
+    add_member(&srv, &group, &b, 5).await;
+    let token = srv.admin_token().await;
+    let npm = Npm::new(&srv, &group, Some(token.clone()));
+    let direct = Npm::new(&srv, &b, Some(token.clone()));
+    // The group still serves the package from its other member once `b` is
+    // gone, so an unpublish finds it.
+    let member = Npm::new(&srv, &a, Some(token));
+    let resp = member.publish("pkg", "1.0.0", &["latest"]).await;
+    assert_eq!(resp.status(), 201);
+    assert_eq!(npm.publish("pkg", "1.0.0", &["latest"]).await.status(), 201);
+    assert_eq!(
+        npm.req(reqwest::Method::PUT, "-/package/pkg/dist-tags/stable")
+            .json(&json!("1.0.0"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+    let before = direct.ok_packument("pkg", false).await;
+
+    let removed = sqlx::query(
+        "DELETE FROM group_member gm USING repository g, repository m \
+         WHERE g.id = gm.group_id AND m.id = gm.member_id AND g.name = $1 AND m.name = $2",
+    )
+    .bind(&group)
+    .bind(&b)
+    .execute(&srv.pool)
+    .await
+    .unwrap();
+    assert_eq!(removed.rows_affected(), 1);
+
+    assert_group_takes_no_changes(&npm, "1.1.0").await;
+    assert_eq!(direct.ok_packument("pkg", false).await, before);
+}
+
 #[tokio::test]
 async fn audits_through_nested_groups_keep_every_reserved_name_inside() {
     let srv = common::start().await;
