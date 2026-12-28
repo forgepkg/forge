@@ -12,6 +12,11 @@
 //! delete, an unlist or a key rotation needs no hook of its own: the next
 //! `apt-get update` finds the fingerprint changed.
 //!
+//! A request that finds the fingerprint current waits for nothing. One that
+//! finds it changed waits for the new generation, unless that fails or the
+//! repository changes faster than an index of it is made: it is then served
+//! the stored generation, whole and older, with a warning in the log.
+//!
 //! A new generation replaces the previous one all at once: its files are
 //! stored, the previous generation's other files deleted and the
 //! fingerprint recorded in one transaction, which also checks that the
@@ -31,6 +36,7 @@ pub mod signing;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+use std::time::Instant;
 
 use forge_crypto::ExposeSecret;
 use forge_db::model::{RepoKind, Repository};
@@ -69,6 +75,10 @@ pub enum IndexError {
     /// The database or the object store is unavailable.
     #[error("{0}")]
     Unavailable(String),
+    /// No key of the repository can sign. The stored generation does not
+    /// stand in for the index: its signature is one that apt refuses.
+    #[error("{0}")]
+    NoSigner(String),
     /// A failure of Forge or of the format.
     #[error("{0}")]
     Internal(String),
@@ -97,11 +107,13 @@ impl From<SigningError> for IndexError {
 }
 
 /// One generation made at a time per repository and process; across
-/// processes the commit's checks keep the newest.
-type Gates = HashMap<i64, Weak<tokio::sync::Mutex<()>>>;
+/// processes the commit's checks keep the newest. It holds when making one
+/// last failed.
+type Gate = tokio::sync::Mutex<Option<Instant>>;
+type Gates = HashMap<i64, Weak<Gate>>;
 static GATES: LazyLock<Mutex<Gates>> = LazyLock::new(Default::default);
 
-fn gate(repository_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+fn gate(repository_id: i64) -> Arc<Gate> {
     let mut gates = GATES.lock().unwrap_or_else(PoisonError::into_inner);
     if gates.len() >= 1024 {
         gates.retain(|_, weak| weak.strong_count() > 0);
@@ -109,7 +121,7 @@ fn gate(repository_id: i64) -> Arc<tokio::sync::Mutex<()>> {
     if let Some(existing) = gates.get(&repository_id).and_then(Weak::upgrade) {
         return existing;
     }
-    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    let gate = Arc::new(Gate::default());
     gates.insert(repository_id, Arc::downgrade(&gate));
     gate
 }
@@ -205,7 +217,8 @@ pub async fn keys(state: &AppState, repo: &Repository) -> Result<Vec<SigningKeyR
     Ok(signing_key_dao::list(&state.pool, repo.id).await?)
 }
 
-/// The file at `path` of `repo`'s indexes, once they are up to date.
+/// The file at `path` of `repo`'s indexes, once they are up to date
+/// ([`ensure_current`]).
 pub async fn file(
     state: &AppState,
     repo: &Repository,
@@ -236,7 +249,37 @@ fn fingerprint(repo: &Repository, versions: &str, keys: &[SigningKeyRow]) -> Str
     hex::encode(digest.finalize())
 }
 
-/// Make `repo`'s index again if what it is made of changed.
+/// What `repo`'s index is made of now.
+struct Wanted {
+    keys: Vec<SigningKeyRow>,
+    versions: String,
+    fingerprint: String,
+}
+
+async fn wanted(
+    state: &AppState,
+    repo: &Repository,
+    package_path: &str,
+) -> Result<Wanted, IndexError> {
+    let keys = keys(state, repo).await?;
+    let versions = index_dao::versions_digest(&state.pool, repo.id, package_path).await?;
+    let fingerprint = fingerprint(repo, &versions, &keys);
+    Ok(Wanted {
+        keys,
+        versions,
+        fingerprint,
+    })
+}
+
+/// The fingerprint of the generation stored for `repo`, if any.
+async fn stored(state: &AppState, repo: &Repository) -> sqlx::Result<Option<String>> {
+    let stored = index_dao::current(&state.pool, repo.id).await?;
+    Ok(stored.filter(|fingerprint| !fingerprint.is_empty()))
+}
+
+/// Make `repo`'s index again if what it is made of changed. When that fails
+/// and there is a stored generation, it stays the one that is served; an
+/// error when there is none, and when no key can sign.
 pub async fn ensure_current(state: &AppState, repo: &Repository) -> Result<(), IndexError> {
     let spec = state
         .formats
@@ -248,17 +291,56 @@ pub async fn ensure_current(state: &AppState, repo: &Repository) -> Result<(), I
             "only hosted repositories keep indexes".into(),
         ));
     }
-    let package_path = spec.descriptor().assets.package;
-    let gate = gate(repo.id);
-    let _held = gate.lock().await;
-    for _ in 0..3 {
-        let keys = keys(state, repo).await?;
-        let versions = index_dao::versions_digest(&state.pool, repo.id, package_path).await?;
-        let fingerprint = fingerprint(repo, &versions, &keys);
-        if index_dao::current(&state.pool, repo.id).await?.as_deref() == Some(&fingerprint) {
+    let arrived = Instant::now();
+    let before = stored(state, repo).await?;
+    if let Some(before) = &before {
+        // Compared before the gate is taken: a request that finds the index
+        // current does not wait for one that makes it.
+        let wanted = wanted(state, repo, spec.descriptor().assets.package).await?;
+        if *before == wanted.fingerprint {
             return Ok(());
         }
-        if generate(state, repo, &spec, &keys, &versions, &fingerprint).await? {
+    }
+    let gate = gate(repo.id);
+    let mut failed = gate.lock().await;
+    if before.is_some() && failed.is_some_and(|at| at > arrived) {
+        // Making it failed while this request waited: the requests behind a
+        // failure do not each repeat it, one after the other.
+        return Ok(());
+    }
+    let error = match make(state, repo, &spec).await {
+        Ok(()) => return Ok(()),
+        Err(error @ IndexError::NoSigner(_)) => return Err(error),
+        Err(error) => error,
+    };
+    // Read again: another process may have made the first one meanwhile.
+    match stored(state, repo).await {
+        Ok(Some(_)) => {
+            *failed = Some(Instant::now());
+            tracing::warn!(
+                repo = %repo.name,
+                error = %error,
+                "the index could not be made; serving the one made before"
+            );
+            Ok(())
+        }
+        _ => Err(error),
+    }
+}
+
+/// Make `repo`'s index, unless it is current by now; again when the
+/// repository changed meanwhile, three times at most.
+async fn make(
+    state: &AppState,
+    repo: &Repository,
+    spec: &Arc<dyn FormatSpec>,
+) -> Result<(), IndexError> {
+    for _ in 0..3 {
+        let wanted = wanted(state, repo, spec.descriptor().assets.package).await?;
+        if stored(state, repo).await?.as_ref() == Some(&wanted.fingerprint) {
+            return Ok(());
+        }
+        if generate(state, repo, spec, &wanted).await? {
             return Ok(());
         }
     }
@@ -338,7 +420,7 @@ fn signers(
             reasons = %reasons,
             "no signing key can sign: the index is not made"
         );
-        return Err(IndexError::Unavailable(format!(
+        return Err(IndexError::NoSigner(format!(
             "the repository {} has no signing key that can sign its index ({reasons}): \
              an administrator must add a signing key",
             repo.name
@@ -347,17 +429,20 @@ fn signers(
     Ok(signers)
 }
 
-/// Make and store a generation. `false` when the repository changed while
-/// it was made (nothing was stored).
+/// Make and store the generation of `wanted`. `false` when the repository
+/// changed while it was made (nothing was stored).
 async fn generate(
     state: &AppState,
     repo: &Repository,
     spec: &Arc<dyn FormatSpec>,
-    rows: &[SigningKeyRow],
-    versions_digest: &str,
-    fingerprint: &str,
+    wanted: &Wanted,
 ) -> Result<bool, IndexError> {
-    let started = std::time::Instant::now();
+    let Wanted {
+        keys: rows,
+        versions: versions_digest,
+        fingerprint,
+    } = wanted;
+    let started = Instant::now();
     let descriptor = spec.descriptor();
     let format = state
         .formats
@@ -445,7 +530,7 @@ async fn generate(
     let grace = state.config.outbox.grace();
     let mut tx = forge_db::begin(&state.pool).await?;
     let current = index_dao::lock(&mut tx, repo.id).await?;
-    if current == fingerprint {
+    if current == *fingerprint {
         // Another process made it meanwhile.
         return Ok(true);
     }
@@ -458,7 +543,7 @@ async fn generate(
         .map(|k| k.fingerprint)
         .collect();
     let keys_then: Vec<String> = rows.iter().map(|k| k.fingerprint.clone()).collect();
-    if versions_now != versions_digest || keys_now != keys_then {
+    if versions_now != *versions_digest || keys_now != keys_then {
         return Ok(false);
     }
     for file in &files {

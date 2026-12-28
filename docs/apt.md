@@ -187,6 +187,15 @@ index no longer names them, so a client never mixes a `Release` and a
 `Packages` of two generations. The `Release` file is signed with every key
 of the repository, with SHA-512.
 
+A client that asks after a change waits until the new index is made; one
+that asks while nothing changed is answered at once, also while an index is
+made. When the new index cannot be made, or the repository changes faster
+than it is made (a CI job that uploads hundreds of packages), the previous
+one is served, whole, and the server's log has a warning ("the index could
+not be made; serving the one made before"): a package uploaded just before
+is then found by a later `apt-get update`. When no key can sign, the requests
+are refused instead ([Signing keys](#signing-keys)).
+
 The web UI browses a repository by distribution, component and
 architecture: its `Release` (date, components, architectures) and, for a
 hosted repository, the packages of each component and architecture, each
