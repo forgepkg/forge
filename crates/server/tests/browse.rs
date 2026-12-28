@@ -1703,3 +1703,125 @@ async fn a_search_of_an_unreadable_repository_is_no_empty_list() {
     .await;
     assert_eq!(status, 404);
 }
+
+/// Through a group, a version has the size and the date of the member that
+/// serves it (#837): a hosted one its push, a proxy's one its download.
+#[tokio::test]
+async fn a_group_page_has_the_sizes_and_dates_of_its_members() {
+    let srv = common::start().await;
+    let upstream = Upstream::start(&[("Both.Lib", "1.0.0"), ("Both.Lib", "2.0.0")]).await;
+    let suffix = common::unique();
+    let (hosted, proxy) = (format!("gsh{suffix}"), format!("gsp{suffix}"));
+    let group = format!("gsg{suffix}");
+    publish_one(&srv, &hosted, "Both.Lib", "3.0.0", false).await;
+    create_proxy(&srv, &proxy, &upstream).await;
+    create_group(&srv, &group, &[&hosted, &proxy]).await;
+    let (u, p) = srv.admin_basic();
+    // Serve the id from the proxy as well as from the hosted member.
+    let resp = srv
+        .client()
+        .put(format!("{}/admin/repositories/{group}", srv.base_url))
+        .basic_auth(&u, Some(&p))
+        .json(&json!({"prefer_hosted": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    for path in [
+        format!("/repository/{proxy}/flat/both.lib/index.json"),
+        format!("/repository/{proxy}/flat/both.lib/2.0.0/both.lib.2.0.0.nupkg"),
+    ] {
+        let resp = srv
+            .client()
+            .get(format!("{}{path}", srv.base_url))
+            .basic_auth(&u, Some(&p))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{path}");
+    }
+
+    let page = |repo: &str| format!("/browse/packages/{repo}/both.lib");
+    let (_, through_group) = admin_send(&srv, reqwest::Method::GET, &page(&group)).await;
+    assert_eq!(versions_of(&through_group), ["1.0.0", "2.0.0", "3.0.0"]);
+    let (_, through_proxy) = admin_send(&srv, reqwest::Method::GET, &page(&proxy)).await;
+    let (_, through_hosted) = admin_send(&srv, reqwest::Method::GET, &page(&hosted)).await;
+    // Listed only; downloaded; pushed: each as its member shows it.
+    assert_eq!(through_group["versions"][0], through_proxy["versions"][0]);
+    assert_eq!(through_group["versions"][0]["size"], json!(null));
+    assert_eq!(through_group["versions"][1], through_proxy["versions"][1]);
+    assert_eq!(through_group["versions"][2], through_hosted["versions"][0]);
+    for version in [1, 2] {
+        let version = &through_group["versions"][version];
+        assert!(version["size"].as_i64().unwrap() > 0, "{version}");
+        assert!(version["published_at"].is_string(), "{version}");
+    }
+}
+
+/// A package all of whose versions are inside the package delay shows
+/// through a group as on its proxy, with when each becomes available
+/// (#837), and is no 404. A version another member serves is available.
+#[tokio::test]
+async fn a_group_page_shows_the_versions_its_proxies_hold_back() {
+    let srv = common::start().await;
+    let (u, p) = srv.admin_basic();
+    let upstream = Upstream::start(&[("New.Lib", "1.0.0"), ("New.Lib", "1.1.0")]).await;
+    let suffix = common::unique();
+    let (slow, open) = (format!("gdp{suffix}"), format!("gdo{suffix}"));
+    let group = format!("gdg{suffix}");
+    create_proxy(&srv, &slow, &upstream).await;
+    let resp = srv
+        .client()
+        .put(format!("{}/admin/repositories/{slow}", srv.base_url))
+        .basic_auth(&u, Some(&p))
+        .json(&json!({"package_delay_seconds": 86_400}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    create_group(&srv, &group, &[&slow]).await;
+
+    let proxy_page = format!("/browse/packages/{slow}/new.lib");
+    let group_page = format!("/browse/packages/{group}/new.lib");
+    let (status, on_proxy) = admin_send(
+        &srv,
+        reqwest::Method::POST,
+        &format!("{proxy_page}/refresh"),
+    )
+    .await;
+    assert_eq!(status, 200, "{on_proxy}");
+    let (status, on_group) = admin_send(&srv, reqwest::Method::GET, &group_page).await;
+    assert_eq!(status, 200, "{on_group}");
+    assert_eq!(versions_of(&on_group), ["1.0.0", "1.1.0"]);
+    for version in on_group["versions"].as_array().unwrap() {
+        assert_eq!(version["delay_status"], "delayed_until", "{version}");
+        assert!(version["delayed_until"].is_string(), "{version}");
+    }
+    assert_eq!(on_group["versions"], on_proxy["versions"]);
+
+    // A second member without a delay serves both: they are available.
+    create_proxy(&srv, &open, &upstream).await;
+    let resp = srv
+        .client()
+        .post(format!(
+            "{}/admin/repositories/{group}/members",
+            srv.base_url
+        ))
+        .basic_auth(&u, Some(&p))
+        .json(&json!({"member": open, "priority": 1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    let (_, _) = admin_send(
+        &srv,
+        reqwest::Method::POST,
+        &format!("/browse/packages/{open}/new.lib/refresh"),
+    )
+    .await;
+    let (_, on_group) = admin_send(&srv, reqwest::Method::GET, &group_page).await;
+    assert_eq!(versions_of(&on_group), ["1.0.0", "1.1.0"], "{on_group}");
+    for version in on_group["versions"].as_array().unwrap() {
+        assert_eq!(version["delay_status"], "available", "{version}");
+    }
+}

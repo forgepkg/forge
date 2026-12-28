@@ -47,7 +47,7 @@
 //! no `/stats` endpoint. The DTOs keep room for them to be added without
 //! breaking the SPA. `published_at` maps to `component.created_at`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
@@ -59,8 +59,9 @@ use chrono::{DateTime, Utc};
 use forge_core::auth::principal::Principal;
 use forge_core::format::Format;
 use forge_core::repo::delay::{AppliedDelay, PackageDelay, PackageGate};
+use forge_core::repo::group::{GroupRepo, MemberVersions};
 use forge_core::repo::proxy::ProxyRepo;
-use forge_core::repo::{RegistrationEntry, SearchParams};
+use forge_core::repo::{RegistrationEntry, RepoReadOps, SearchParams};
 use forge_db::model::{RepoKind, Repository};
 use forge_db::{component_dao, proxy_dao, repository_dao};
 use forge_format_api::Storage;
@@ -427,14 +428,16 @@ pub struct DetailVersion {
     /// Whether the version is listed.
     pub listed: bool,
     /// `.nupkg` byte size, if a stored asset is known (None for not-yet-cached
-    /// proxy versions or group-resolved versions).
+    /// proxy versions). Through a group, of the member serving the version,
+    /// as `published_at` and the delay are.
     pub size: Option<i64>,
     /// When the version was stored here (`component.created_at`), if it is:
     /// the push time on a hosted repository, and on a proxy the time Forge
     /// first downloaded it from the upstream (`None` until then), which the
     /// web UI labels "Cached" rather than "Published".
     pub published_at: Option<DateTime<Utc>>,
-    /// Proxy package-delay status (`null` for hosted/group versions).
+    /// Proxy package-delay status (`null` for a version served from a hosted
+    /// repository).
     pub delay_status: Option<DelayStatus>,
     /// When a delayed proxy version becomes available (`first_seen_at + delay`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -588,14 +591,23 @@ pub async fn package_detail(
         Ok(target) => target,
         Err(response) => return response,
     };
-    let listing = listing_of(&state, &repo, &format, &principal, &lower).await;
+    let group = group_resolver(&state, &repo, &format, &principal);
+    let listing = listing_of(&state, &repo, group.as_deref(), &format, &lower).await;
     let age = listing.age();
     let refreshing =
         state
             .browse_refreshes
             .start(&state, listing.due, &listing.holding, &principal, &lower);
     cached_detail(
-        &state, &repo, &format, principal, &id, &lower, age, refreshing,
+        &state,
+        &repo,
+        &format,
+        principal,
+        &id,
+        &lower,
+        group.as_ref(),
+        age,
+        refreshing,
     )
     .await
 }
@@ -620,7 +632,8 @@ pub async fn refresh_package(
     if let Err(e) = refresh_from_upstream(&state, &repo, &format, principal.clone(), &lower).await {
         return read_err(e);
     }
-    let listing = listing_of(&state, &repo, &format, &principal, &lower).await;
+    let group = group_resolver(&state, &repo, &format, &principal);
+    let listing = listing_of(&state, &repo, group.as_deref(), &format, &lower).await;
     cached_detail(
         &state,
         &repo,
@@ -628,6 +641,7 @@ pub async fn refresh_package(
         principal,
         &id,
         &lower,
+        group.as_ref(),
         listing.age(),
         false,
     )
@@ -644,45 +658,50 @@ async fn cached_detail(
     principal: Principal,
     id: &str,
     lower: &str,
+    group: Option<&Arc<GroupRepo>>,
     ListingAge {
+        proxies,
         cached_at,
         upstream_failed,
     }: ListingAge,
     refreshing: bool,
 ) -> Response {
-    let ops = match state.cached_read_ops_for(repo, principal).await {
-        Ok(o) => o,
-        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response(),
+    // A group is read through the request's one resolver of it, which has
+    // its graph already. (`package_target` checked the group's selector.)
+    let ops: Arc<dyn RepoReadOps> = match group {
+        Some(group) => group.clone(),
+        None => match state.cached_read_ops_for(repo, principal).await {
+            Ok(o) => o,
+            Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response(),
+        },
     };
 
-    // Visible versions (delay-gated + group-resolved by the read ops).
-    let versions = match ops.list_versions(&repo.name, lower).await {
-        Ok(v) => v,
-        Err(e) => return read_err(e),
+    // Visible versions (delay-gated + group-resolved by the read ops), and,
+    // through a group, the member each is served from.
+    let (versions, served_by) = match group {
+        Some(group) => match group.versions_by_member(&repo.name, lower).await {
+            Ok(members) => (group.merge_versions(&members), served_by(&members)),
+            Err(e) => return read_err(e),
+        },
+        None => match ops.list_versions(&repo.name, lower).await {
+            Ok(v) => (v, HashMap::new()),
+            Err(e) => return read_err(e),
+        },
     };
+    let holder = |version: &str| served_by.get(version).unwrap_or(repo);
 
-    // For a proxy, also gather versions discovered upstream that are still inside
-    // the package-delay window. These are intentionally absent from
+    // For a proxy, and a group's serving proxies, also gather versions
+    // discovered upstream that are still inside the package-delay window. These are intentionally absent from
     // `list_versions` (which only returns downloadable versions); we surface them
     // so the UI can render a delay badge for content that exists but is not yet
     // downloadable. A package whose *only* versions are delayed is still a real
     // package, so we must not 404 it just because `versions` is empty.
-    let is_proxy = repo.kind() == RepoKind::Proxy;
-    let gate = if is_proxy {
-        match package_gate(state, repo, lower).await {
-            Ok(gate) => Some(gate),
-            Err(e) => return db_error(e),
-        }
-    } else {
-        None
+    let (mut gates, delayed) = match delays_of(state, &proxies, lower).await {
+        Ok(delays) => delays,
+        Err(e) => return db_error(e),
     };
-    let delayed = match &gate {
-        Some(gate) => match delayed_proxy_versions(state, repo, lower, gate).await {
-            Ok(d) => d,
-            Err(e) => return db_error(e),
-        },
-        None => Vec::new(),
-    };
+    let visible: HashSet<&str> = versions.iter().map(|v| v.version.as_str()).collect();
+    let delayed = earliest_delayed(format.as_ref(), delayed, &visible);
 
     if versions.is_empty() && delayed.is_empty() {
         return (StatusCode::NOT_FOUND, "package not found").into_response();
@@ -743,34 +762,35 @@ async fn cached_detail(
         dependency_groups_by_version.insert(entry.version.clone(), mapped);
     }
 
-    // Per-version size / published_at from the local component rows when
-    // present (one query for every version, not two per version).
-    let local: std::collections::HashMap<String, (DateTime<Utc>, Option<i64>)> =
-        component_dao::version_sizes(&state.pool, repo.id, lower, format.package_asset_path())
+    // Per-version size / published_at from the component rows of the
+    // repository that serves the version, when present (one query for every
+    // version of a repository, not two per version).
+    let holders: BTreeSet<i64> = versions.iter().map(|v| holder(&v.version).id).collect();
+    let mut local: HashMap<(i64, String), (DateTime<Utc>, Option<i64>)> = HashMap::new();
+    for id in holders {
+        match component_dao::version_sizes(&state.pool, id, lower, format.package_asset_path())
             .await
-            .unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "browse: version sizes lookup failed");
-                Vec::new()
-            })
-            .into_iter()
-            .map(|(version, created_at, size)| (version, (created_at, size)))
-            .collect();
+        {
+            Ok(rows) => local.extend(
+                rows.into_iter()
+                    .map(|(version, created_at, size)| ((id, version), (created_at, size))),
+            ),
+            Err(e) => tracing::warn!(error = %e, "browse: version sizes lookup failed"),
+        }
+    }
     let mut detail_versions = Vec::with_capacity(versions.len() + delayed.len());
     for v in &versions {
-        let (size, published_at) = match local.get(&v.version) {
+        let holder = holder(&v.version);
+        let (size, published_at) = match local.get(&(holder.id, v.version.clone())) {
             Some((created_at, size)) => (*size, Some(*created_at)),
             None => (None, None),
         };
 
         // A version returned by `list_versions` on a proxy has already cleared
         // the delay window (the ops gate it), so it is `Available`. We still
-        // report `delay_status` for proxies so the UI can render the badge
-        // distinctly from hosted/group.
-        let delay_status = if is_proxy {
-            Some(DelayStatus::Available)
-        } else {
-            None
-        };
+        // report `delay_status` for proxies, a group's too, so the UI can
+        // render the badge distinctly from hosted.
+        let delay_status = (holder.kind() == RepoKind::Proxy).then_some(DelayStatus::Available);
 
         detail_versions.push(DetailVersion {
             version: v.version.clone(),
@@ -780,8 +800,8 @@ async fn cached_detail(
             published_at,
             delay_status,
             delayed_until: None,
-            delay_released_at: gate
-                .as_ref()
+            delay_released_at: gates
+                .get(&holder.id)
                 .and_then(|g| g.released.get(&v.version).copied()),
             retention_status: None,
         });
@@ -841,7 +861,8 @@ async fn cached_detail(
         deprecated,
         description,
         readme,
-        package_delay: gate
+        package_delay: gates
+            .remove(&repo.id)
             .filter(|_| {
                 crate::admin::repositories::without_package_delay(state, &repo.format).is_none()
             })
@@ -851,6 +872,84 @@ async fn cached_detail(
         upstream_failed,
     })
     .into_response()
+}
+
+/// The resolver a request reads group `repo` through, for `principal` and
+/// from what Forge holds: one for all its reads, which share its graph.
+/// `None` for a repository of another kind.
+fn group_resolver(
+    state: &AppState,
+    repo: &Repository,
+    format: &Arc<dyn Format>,
+    principal: &Principal,
+) -> Option<Arc<GroupRepo>> {
+    (repo.kind() == RepoKind::Group).then(|| {
+        Arc::new(
+            state
+                .group_repo(principal.clone(), true)
+                .with_format(format.clone()),
+        )
+    })
+}
+
+/// The member each version is served from through a group: the first, by
+/// priority, that lists it.
+fn served_by(members: &[MemberVersions]) -> HashMap<String, Repository> {
+    let mut served_by = HashMap::new();
+    for member in members {
+        for entry in &member.versions {
+            served_by
+                .entry(entry.version.clone())
+                .or_insert_with(|| member.repo.clone());
+        }
+    }
+    served_by
+}
+
+/// The package delay of `lower` on each of `proxies`, by its id, and the
+/// versions of it they still hold back (a version once per proxy).
+async fn delays_of(
+    state: &AppState,
+    proxies: &[Repository],
+    lower: &str,
+) -> Result<(HashMap<i64, PackageGate>, Vec<DetailVersion>), sqlx::Error> {
+    let mut gates = HashMap::with_capacity(proxies.len());
+    let mut delayed = Vec::new();
+    for proxy in proxies {
+        let gate = package_gate(state, proxy, lower).await?;
+        delayed.extend(delayed_proxy_versions(state, proxy, lower, &gate).await?);
+        gates.insert(proxy.id, gate);
+    }
+    Ok((gates, delayed))
+}
+
+/// Of the versions proxies hold back (`delayed`), those the page does not
+/// have as `visible` from another member already, each once: as the proxy
+/// that serves it first has it. In the order of the versions.
+fn earliest_delayed(
+    format: &dyn Format,
+    delayed: Vec<DetailVersion>,
+    visible: &HashSet<&str>,
+) -> Vec<DetailVersion> {
+    let mut earliest: HashMap<String, DetailVersion> = HashMap::new();
+    for version in delayed {
+        if visible.contains(version.version.as_str()) {
+            continue;
+        }
+        match earliest.entry(version.version.clone()) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(version);
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                if version.delayed_until < entry.get().delayed_until {
+                    entry.insert(version);
+                }
+            }
+        }
+    }
+    let mut delayed: Vec<DetailVersion> = earliest.into_values().collect();
+    delayed.sort_by(|a, b| format.compare_versions(&a.version, &b.version));
+    delayed
 }
 
 /// The latest of a package's `registration` entries: the one its `latest`
@@ -918,6 +1017,9 @@ struct Listing {
     /// the oldest such time among its serving proxies that hold the package.
     /// `None` when none of them recorded one.
     cached_at: Option<DateTime<Utc>>,
+    /// The proxies the package is read from: this one, or a group's serving
+    /// it to the caller, highest priority first.
+    proxies: Vec<Repository>,
     /// The online proxies holding the package whose listing is due for a
     /// refresh: never recorded, past the proxy's metadata TTL, or older than
     /// its last edit or cache invalidation (`updated_at`).
@@ -934,6 +1036,7 @@ struct Listing {
 impl Listing {
     fn age(&self) -> ListingAge {
         ListingAge {
+            proxies: self.proxies.clone(),
             cached_at: self.cached_at,
             upstream_failed: self.failed.clone(),
         }
@@ -942,40 +1045,42 @@ impl Listing {
 
 /// What a package page says of its [`Listing`].
 struct ListingAge {
+    proxies: Vec<Repository>,
     cached_at: Option<DateTime<Utc>>,
     upstream_failed: Vec<String>,
 }
 
 /// The [`Listing`] of package `lower` of `repo`: a proxy's own, a group's
-/// over the proxies serving the package to `principal`, nothing for a hosted
+/// over the proxies serving the package to the caller (`group`, the
+/// request's resolver of it), nothing for a hosted
 /// repository. A proxy that holds nothing of the package counts for neither:
 /// looking at a page discovers nothing. Best effort: a failure to tell
 /// leaves the page without an age, and refreshes nothing.
 async fn listing_of(
     state: &AppState,
     repo: &Repository,
+    group: Option<&GroupRepo>,
     format: &Arc<dyn Format>,
-    principal: &Principal,
     lower: &str,
 ) -> Listing {
     let proxies: Vec<Repository> = match repo.kind() {
         RepoKind::Hosted => return Listing::default(),
         RepoKind::Proxy => vec![repo.clone()],
-        RepoKind::Group => match state
-            .group_repo(principal.clone(), true)
-            .with_format(format.clone())
-            .serving_leaves(&repo.name, lower)
-            .await
-        {
-            Ok(leaves) => leaves
-                .into_iter()
-                .filter(|leaf| leaf.kind() == RepoKind::Proxy)
-                .collect(),
-            Err(e) => {
-                tracing::warn!(repo = %repo.name, id = %lower, error = %e, "browse: the group's serving members could not be resolved");
+        RepoKind::Group => {
+            let Some(group) = group else {
                 return Listing::default();
+            };
+            match group.serving_leaves(&repo.name, lower).await {
+                Ok(leaves) => leaves
+                    .into_iter()
+                    .filter(|leaf| leaf.kind() == RepoKind::Proxy)
+                    .collect(),
+                Err(e) => {
+                    tracing::warn!(repo = %repo.name, id = %lower, error = %e, "browse: the group's serving members could not be resolved");
+                    return Listing::default();
+                }
             }
-        },
+        }
     };
     if proxies.is_empty() {
         return Listing::default();
@@ -988,10 +1093,16 @@ async fn listing_of(
         Ok(found) => found,
         Err(e) => {
             tracing::warn!(repo = %repo.name, id = %lower, error = %e, "browse: when the upstream listed the package could not be read");
-            return Listing::default();
+            return Listing {
+                proxies,
+                ..Listing::default()
+            };
         }
     };
-    let mut listing = Listing::default();
+    let mut listing = Listing {
+        proxies: proxies.clone(),
+        ..Listing::default()
+    };
     for (proxy, held) in proxies.into_iter().zip(states) {
         if !held.holds {
             continue;

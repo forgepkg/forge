@@ -239,6 +239,16 @@ pub struct GroupRepo {
     graphs: tokio::sync::Mutex<HashMap<String, Arc<GroupGraph>>>,
 }
 
+/// What one member of a group lists of a package
+/// ([`GroupRepo::versions_by_member`]).
+#[derive(Debug, Clone)]
+pub struct MemberVersions {
+    /// The member (a hosted or proxy repository).
+    pub repo: Repository,
+    /// The versions it lists, ascending.
+    pub versions: Vec<VersionEntry>,
+}
+
 /// A visible member: its repository row (carrying its own `name`) and the ops to
 /// read it, in descending priority order.
 struct VisibleMember {
@@ -861,6 +871,57 @@ impl GroupRepo {
             .collect())
     }
 
+    /// The versions each serving member lists of `id`, highest priority
+    /// first, of the members that answered: what
+    /// [`RepoReadOps::list_versions`] merges ([`Self::merge_versions`]), with
+    /// who has what. Fails as it does.
+    pub async fn versions_by_member(
+        &self,
+        repo: &str,
+        id: &str,
+    ) -> Result<Vec<MemberVersions>, RepoError> {
+        let graph = self.group_graph(repo).await?;
+        let members = self.serving_members_for_id(&graph, id).await?;
+        let answers = a_few_at_a_time(
+            members
+                .iter()
+                .map(|m| m.ops.list_versions(&m.repo.name, id))
+                .collect(),
+        )
+        .await;
+        let mut listed = Vec::with_capacity(members.len());
+        let mut failures = MemberFailures::default();
+        for (m, answer) in members.iter().zip(answers) {
+            match answer {
+                Ok(versions) => {
+                    failures.ok();
+                    listed.push(MemberVersions {
+                        repo: m.repo.clone(),
+                        versions,
+                    });
+                }
+                Err(e) => failures.failed(&m.repo.name, e),
+            }
+        }
+        failures.into_merged_result(listed.iter().all(|m| m.versions.is_empty()))?;
+        Ok(listed)
+    }
+
+    /// The union of the members' versions, ascending, deduplicated by
+    /// normalized version: the first member listing one (the one with the
+    /// highest priority) decides its casing and the rest of its entry.
+    pub fn merge_versions(&self, members: &[MemberVersions]) -> Vec<VersionEntry> {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut merged: Vec<VersionEntry> = Vec::new();
+        for entry in members.iter().flat_map(|m| &m.versions) {
+            if seen.insert(&entry.version) {
+                merged.push(entry.clone());
+            }
+        }
+        merged.sort_by(|a, b| self.compare_versions(&a.version, &b.version));
+        merged
+    }
+
     /// The members' registrations of `id` merged, deduplicated by version,
     /// the highest-priority member's entry winning; `dated`: their
     /// [`RepoReadOps::dated_registration`]s.
@@ -873,16 +934,25 @@ impl GroupRepo {
         let graph = self.group_graph(repo).await?;
         let members = self.serving_members_for_id(&graph, id).await?;
 
+        let answers = a_few_at_a_time(
+            members
+                .iter()
+                .map(|m| {
+                    if dated {
+                        m.ops.dated_registration(&m.repo.name, id)
+                    } else {
+                        m.ops.registration(&m.repo.name, id)
+                    }
+                })
+                .collect(),
+        )
+        .await;
+
         // Merge, dedup by version (id is fixed here), highest-priority wins.
         let mut seen: HashSet<String> = HashSet::new();
         let mut merged: Vec<RegistrationEntry> = Vec::new();
         let mut failures = MemberFailures::default();
-        for m in &members {
-            let entries = if dated {
-                m.ops.dated_registration(&m.repo.name, id).await
-            } else {
-                m.ops.registration(&m.repo.name, id).await
-            };
+        for (m, entries) in members.iter().zip(answers) {
             match entries {
                 Ok(entries) => {
                     failures.ok();
@@ -1420,31 +1490,7 @@ impl RepoReadOps for GroupRepo {
     }
 
     async fn list_versions(&self, repo: &str, id: &str) -> Result<Vec<VersionEntry>, RepoError> {
-        let graph = self.group_graph(repo).await?;
-        let members = self.serving_members_for_id(&graph, id).await?;
-
-        // Union across serving members, deduped by normalized version. Members
-        // are highest-priority first, so the first sighting of a version wins
-        // (its `original_id`/casing comes from the highest-priority member).
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut merged: Vec<VersionEntry> = Vec::new();
-        let mut failures = MemberFailures::default();
-        for m in &members {
-            match m.ops.list_versions(&m.repo.name, id).await {
-                Ok(entries) => {
-                    failures.ok();
-                    for entry in entries {
-                        if seen.insert(entry.version.clone()) {
-                            merged.push(entry);
-                        }
-                    }
-                }
-                Err(e) => failures.failed(&m.repo.name, e),
-            }
-        }
-        failures.into_merged_result(merged.is_empty())?;
-        merged.sort_by(|a, b| self.compare_versions(&a.version, &b.version));
-        Ok(merged)
+        Ok(self.merge_versions(&self.versions_by_member(repo, id).await?))
     }
 
     async fn resolve_nupkg(
@@ -1792,7 +1838,8 @@ fn upstream_window(wanted: usize) -> usize {
         .min(SearchParams::MAX_TAKE)
 }
 
-/// How many members a group searches at a time.
+/// How many members a group asks at a time, in a search and where a read
+/// needs every member's answer.
 const MEMBER_SEARCHES: usize = 4;
 
 /// Whether a group search reads `leaf` through its upstream's search: an
@@ -1828,6 +1875,17 @@ async fn first_search(
     let window = matches!(filter, PackageFilter::AllowAll).then(|| upstream_window(wanted));
     let result = search_member(ops, leaf, params, window, filter).await?;
     Ok(MemberSearch::upstream(window, result))
+}
+
+/// The answers of `reads`, one per member and in their order, asked
+/// [`MEMBER_SEARCHES`] at a time: a slow member (a proxy whose upstream does
+/// not answer) holds up the merge once, not every member after it.
+async fn a_few_at_a_time<T>(reads: Vec<futures_util::future::BoxFuture<'_, T>>) -> Vec<T> {
+    use futures_util::StreamExt;
+    futures_util::stream::iter(reads)
+        .buffered(MEMBER_SEARCHES)
+        .collect()
+        .await
 }
 
 /// The hits of `ids` a local `member` won on the final page

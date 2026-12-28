@@ -4020,3 +4020,127 @@ async fn a_scope_never_widens_what_the_guards_allow() {
     let g = pass_through_group_repo(&pool, blobs, principal, &[(&public, &public_ops)]);
     assert_eq!(sorted_versions(&g, &group.name, "sample").await, ["2.0.0"]);
 }
+
+/// A proxy member that answers a listing or a registration only once
+/// another member was asked for it too.
+struct WaitsForTheOther {
+    versions: Vec<&'static str>,
+    met: Arc<tokio::sync::Barrier>,
+}
+
+#[async_trait]
+impl RepoReadOps for WaitsForTheOther {
+    async fn list_versions(
+        &self,
+        repo: &str,
+        id: &str,
+    ) -> Result<Vec<forge_core::repo::VersionEntry>, RepoError> {
+        self.met.wait().await;
+        self.answers().list_versions(repo, id).await
+    }
+
+    async fn resolve_nupkg(
+        &self,
+        _repo: &str,
+        _id: &str,
+        _version: &str,
+    ) -> Result<Option<NupkgLocation>, RepoError> {
+        Ok(None)
+    }
+
+    async fn resolve_nuspec(
+        &self,
+        _repo: &str,
+        _id: &str,
+        _version: &str,
+    ) -> Result<Option<Vec<u8>>, RepoError> {
+        Ok(None)
+    }
+
+    async fn registration(
+        &self,
+        repo: &str,
+        id: &str,
+    ) -> Result<Vec<forge_core::repo::RegistrationEntry>, RepoError> {
+        self.met.wait().await;
+        self.answers().registration(repo, id).await
+    }
+
+    async fn search(
+        &self,
+        repo: &str,
+        params: &SearchParams,
+    ) -> Result<forge_core::repo::SearchResult, RepoError> {
+        self.answers().search(repo, params).await
+    }
+}
+
+impl WaitsForTheOther {
+    fn answers(&self) -> FakeProxy {
+        FakeProxy {
+            versions: self.versions.clone(),
+            fail: false,
+        }
+    }
+}
+
+struct WaitingFactory(HashMap<i64, Arc<WaitsForTheOther>>);
+
+impl MemberOpsFactory for WaitingFactory {
+    fn ops_for(&self, member: &Repository) -> Result<Arc<dyn RepoReadOps>, RepoError> {
+        Ok(self.0[&member.id].clone())
+    }
+}
+
+/// A package's versions and registration are asked of the members at once,
+/// not one after another (#837): each of these answers only when both are
+/// asked. The merge still goes by priority, and says who has what.
+#[tokio::test]
+async fn members_are_asked_for_a_package_at_once() {
+    let pool = common::pool().await;
+    let first = seed_proxy_member(&pool).await;
+    let second = seed_proxy_member(&pool).await;
+    let group = seed_group(&pool).await;
+    for (member, priority) in [(&first, 100), (&second, 10)] {
+        repository_dao::add_group_member(&pool, group.id, member.id, priority)
+            .await
+            .unwrap();
+    }
+    let met = Arc::new(tokio::sync::Barrier::new(2));
+    let member = |versions: Vec<&'static str>| {
+        Arc::new(WaitsForTheOther {
+            versions,
+            met: met.clone(),
+        })
+    };
+    let factory = WaitingFactory(HashMap::from([
+        (first.id, member(vec!["1.0.0", "2.0.0"])),
+        (second.id, member(vec!["2.0.0", "3.0.0"])),
+    ]));
+    let authz = Authz::new(pool.clone(), Cache::l1_only(16));
+    let g = GroupRepo::new(
+        pool.clone(),
+        user(&pool).await,
+        Arc::new(factory),
+        authz,
+        TEST_MAX_DEPTH,
+    )
+    .with_format(Arc::new(nuget()));
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let by_member = g.versions_by_member(&group.name, "sample").await.unwrap();
+        let holders: Vec<(i64, usize)> = by_member
+            .iter()
+            .map(|m| (m.repo.id, m.versions.len()))
+            .collect();
+        assert_eq!(holders, [(first.id, 2), (second.id, 2)]);
+        assert_eq!(
+            sorted_versions(&g, &group.name, "sample").await,
+            ["1.0.0", "2.0.0", "3.0.0"]
+        );
+        let registration = g.registration(&group.name, "sample").await.unwrap();
+        assert_eq!(registration.len(), 3);
+    })
+    .await
+    .expect("the members were asked one after another");
+}
