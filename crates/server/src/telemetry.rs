@@ -866,9 +866,14 @@ pub async fn track(State(recorder): State<Arc<Recorder>>, req: Request, next: Ne
         .map(|p| p.as_str().to_owned());
     let span = request_span(&req, surface, route.as_deref());
     // Health probes are no traffic.
-    let counted = (surface != Surface::Health && recorder.enabled()).then(|| Counted {
-        slot: forge_traffic::Slot::new(),
-        recorder,
+    let counted = (surface != Surface::Health && recorder.enabled()).then(|| {
+        let area = crate::traffic::area_of(req.uri().path());
+        Counted {
+            slot: forge_traffic::Slot::new(),
+            area,
+            path: crate::traffic::counted_path(area, req.uri().path()),
+            recorder,
+        }
     });
     let started = Instant::now();
     let active = forge_telemetry::http::Active::start(method);
@@ -905,6 +910,10 @@ pub async fn track(State(recorder): State<Arc<Recorder>>, req: Request, next: Ne
 /// A request to count in the traffic statistics once its body is sent.
 struct Counted {
     recorder: Arc<Recorder>,
+    /// What it asked for, and the path it is counted under, unless a
+    /// repository is noted.
+    area: forge_traffic::Area,
+    path: String,
     /// What the layers inside noted.
     slot: forge_traffic::Slot,
 }
@@ -956,6 +965,11 @@ impl Drop for CountingBody {
             counted.recorder.record(forge_traffic::Event {
                 at: chrono::Utc::now(),
                 bytes: self.bytes,
+                outside: forge_traffic::Outside {
+                    area: counted.area,
+                    path: counted.path,
+                    status: self.status,
+                },
                 noted: counted.slot.take(),
             });
         }

@@ -66,12 +66,44 @@ struct Db {
     info: DbInfo,
 }
 
+/// The country of an internal address ([`is_internal`]).
+pub const INTERNAL: &str = "internal";
+/// The autonomous system of an internal address: the last number, which is
+/// reserved and never assigned (RFC 7300).
+pub const INTERNAL_ASN: u32 = u32::MAX;
+/// The organisation of [`INTERNAL_ASN`].
+pub const INTERNAL_ORG: &str = "Internal network";
+
+/// Whether `ip` is an address of an internal network, which no geolocation
+/// database knows: a private one (`10.0.0.0/8`, `172.16.0.0/12`,
+/// `192.168.0.0/16`, IPv6 `fc00::/7`), the shared address space
+/// (`100.64.0.0/10`, used inside clusters and VPNs), a link-local or a
+/// loopback one.
+pub fn is_internal(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || (a == 100 && (64..128).contains(&b))
+        }
+        // The loopback address is `::` once it is cut to its /64.
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+        }
+    }
+}
+
 /// Where an address is.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Location {
-    /// ISO 3166-1 alpha-2; `""` unknown.
+    /// ISO 3166-1 alpha-2; [`INTERNAL`]; `""` unknown.
     pub country: String,
-    /// `0` unknown.
+    /// [`INTERNAL_ASN`]; `0` unknown.
     pub asn: u32,
     /// `""` unknown.
     pub as_org: String,
@@ -174,7 +206,8 @@ impl Geo {
         GeoKind::ALL.iter().any(|k| self.get(*k).is_some())
     }
 
-    /// Where `ip` is, as far as the loaded databases know.
+    /// Where `ip` is, as far as the loaded databases know. An internal
+    /// address they do not know is [`INTERNAL`], with or without them.
     pub fn locate(&self, ip: IpAddr) -> Location {
         let ip = ip.to_canonical();
         let mut location = Location::default();
@@ -199,6 +232,15 @@ impl Geo {
                     .autonomous_system_organization
                     .unwrap_or_default()
                     .to_string();
+            }
+        }
+        if is_internal(ip) {
+            if location.country.is_empty() {
+                location.country = INTERNAL.to_string();
+            }
+            if location.asn == 0 {
+                location.asn = INTERNAL_ASN;
+                location.as_org = INTERNAL_ORG.to_string();
             }
         }
         location
@@ -295,6 +337,52 @@ mod tests {
             geo.info(GeoKind::Asn).unwrap().database_type,
             "GeoLite2-ASN"
         );
+    }
+
+    #[test]
+    fn internal_addresses_are_told_from_unknown_ones() {
+        let geo = Geo::default();
+        for ip in [
+            "10.10.1.2",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.178.20",
+            "100.64.0.1",
+            "169.254.1.1",
+            "127.0.0.1",
+            "::ffff:192.168.1.1",
+            "fd00:1:2:3::",
+            "fe80::",
+            "::",
+        ] {
+            assert_eq!(
+                geo.locate(ip.parse().unwrap()),
+                Location {
+                    country: INTERNAL.into(),
+                    asn: INTERNAL_ASN,
+                    as_org: INTERNAL_ORG.into(),
+                },
+                "{ip}"
+            );
+        }
+        for ip in [
+            "172.32.0.1",
+            "172.15.0.1",
+            "100.128.0.1",
+            "11.0.0.1",
+            "2001:db8::",
+        ] {
+            assert_eq!(geo.locate(ip.parse().unwrap()), Location::default(), "{ip}");
+        }
+        // A database that knows the network wins.
+        geo.load(
+            GeoKind::Country,
+            country_db(&[("10.0.0.0/8", "DE")]),
+            "1".into(),
+        )
+        .unwrap();
+        let at = geo.locate("10.10.1.2".parse().unwrap());
+        assert_eq!((at.country.as_str(), at.asn), ("DE", INTERNAL_ASN));
     }
 
     #[test]

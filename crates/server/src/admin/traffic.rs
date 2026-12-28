@@ -1,12 +1,15 @@
 //! The traffic statistics (Admin → Traffic). **Admin-only.**
 //!
-//! * `GET /admin/traffic?range=&instance=&repository=&network=&country=&asn=`
+//! * `GET /admin/traffic?range=&instance=&repository=&area=&path=&status=&network=&country=&asn=`
 //!   — the requests of a range of days ([`forge_traffic::query::Overview`])
 //!   over every instance or the one `instance` names: by day, repository,
-//!   country, autonomous system and client network. `range` is one of
+//!   area ([`forge_traffic::Area`]: what the requests to no repository asked
+//!   for), URL and status (of those requests alone), country, autonomous system and client network. `range` is one of
 //!   [`RANGES`] (default `30d`), or `from` and `to` (dates, both included)
 //!   give it. `repository=-` keeps the requests that addressed no
-//!   repository, `country=-` and `asn=0` the ones from nowhere known.
+//!   repository, `area=-` those of them counted before Forge told the areas
+//!   apart, `country=-` and `asn=0` the ones from nowhere known,
+//!   `country=internal` and `asn=4294967295` the ones from internal networks.
 //! * `GET /admin/settings/traffic` answers the [`TrafficSettings`]; `PUT`
 //!   changes the fields a body names, for every instance (each follows with
 //!   its next flush).
@@ -40,7 +43,8 @@ pub const RANGES: [(&str, i64); 5] = [
     ("365d", 365),
 ];
 
-/// What a filter value says for "none" (no repository, no known country).
+/// What a filter value says for "none" (no repository, no area recorded, no
+/// known country).
 const NONE: &str = "-";
 
 /// The query of the overview.
@@ -53,11 +57,21 @@ pub struct OverviewQuery {
     pub instance: Option<String>,
     /// Only this repository's requests; `-` for the ones to none.
     pub repository: Option<String>,
+    /// Only the requests to no repository that asked for this area (its id);
+    /// `-` for the ones counted before the areas were told apart.
+    pub area: Option<String>,
+    /// Only the requests to no repository for this URL's path (as the
+    /// answer's `paths` name it).
+    pub path: Option<String>,
+    /// Only the requests to no repository answered with this status.
+    pub status: Option<u16>,
     /// Only this client network's requests.
     pub network: Option<String>,
-    /// Only this country's requests (ISO code); `-` for unknown.
+    /// Only this country's requests (ISO code); `internal` for the internal
+    /// networks, `-` for unknown.
     pub country: Option<String>,
-    /// Only this autonomous system's requests; `0` for unknown.
+    /// Only this autonomous system's requests; 4294967295 for the internal
+    /// networks, `0` for unknown.
     pub asn: Option<u32>,
 }
 
@@ -119,6 +133,9 @@ impl OverviewQuery {
         Filter {
             instance: self.instance.clone().filter(|i| !i.is_empty()),
             repository: some(&self.repository),
+            area: some(&self.area),
+            path: self.path.clone().filter(|p| !p.is_empty()),
+            status: self.status,
             network: self.network.clone().filter(|n| !n.is_empty()),
             country: some(&self.country),
             asn: self.asn,
@@ -473,12 +490,14 @@ mod tests {
     fn a_dash_filters_for_none() {
         let q = OverviewQuery {
             repository: Some("-".into()),
+            area: Some("sign-in-sso".into()),
             country: Some("DE".into()),
             network: Some(String::new()),
             ..OverviewQuery::default()
         };
         let f = q.filter();
         assert_eq!(f.repository.as_deref(), Some(""));
+        assert_eq!(f.area.as_deref(), Some("sign-in-sso"));
         assert_eq!(f.country.as_deref(), Some("DE"));
         assert_eq!(f.network, None);
     }

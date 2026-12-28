@@ -5,7 +5,9 @@
 //!
 //! * **Recording** ([`Recorder`]) is a counter update in memory, behind one
 //!   short lock: no I/O on the request path. A request is counted under its
-//!   day (UTC), its repository and its client network, with the bytes sent.
+//!   day (UTC), its repository and its client network, with the bytes sent;
+//!   one that addressed no repository under what it asked for ([`Area`]),
+//!   its URL's path and the status it was answered with ([`Outside`]).
 //! * **What a request is** comes from the layers that know it: the server's
 //!   outermost middleware opens a [`Slot`] around the request, and the
 //!   principal layer ([`note_client`]) and the handlers that resolve a
@@ -26,6 +28,7 @@
 //! are then still counted by repository, country and autonomous system, the
 //! address only looked up in memory before it is dropped.
 
+mod area;
 mod distinct;
 pub mod geo;
 pub mod layout;
@@ -40,7 +43,8 @@ pub mod testing;
 
 use std::sync::Arc;
 
-pub use geo::{DbInfo, Geo, GeoKind, Location};
+pub use area::{Area, Outside};
+pub use geo::{DbInfo, Geo, GeoKind, Location, INTERNAL, INTERNAL_ASN};
 pub use layout::{instance_id, FlushReport, Flusher};
 pub use objects::{Listed, MemoryObjects, Objects};
 pub use record::{Drained, Event, PendingCounts, PendingKey, Recorder, OTHER};
