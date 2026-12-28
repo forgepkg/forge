@@ -955,6 +955,17 @@ pub async fn existing_manifests(
     .await
 }
 
+/// The digest of a manifest [`set_tag`] named, read in its transaction: the
+/// image's lock ([`lock_image`]) keeps the manifest from being deleted.
+pub async fn manifest_digest(
+    tx: &mut Transaction<'_, Postgres>,
+    manifest_id: i64,
+) -> sqlx::Result<String> {
+    sqlx::query_scalar!("SELECT digest FROM oci_manifest WHERE id = $1", manifest_id)
+        .fetch_one(&mut **tx)
+        .await
+}
+
 /// Outcome of pointing a tag at a manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TagWrite {
@@ -967,7 +978,9 @@ pub enum TagWrite {
     Unchanged,
     /// The tag points at another manifest and may not be moved; nothing
     /// changed.
-    Refused,
+    Refused {
+        current: i64,
+    },
 }
 
 /// Point `tag` at `manifest_id`. A tag pointing at another manifest is moved
@@ -1014,7 +1027,7 @@ pub async fn set_tag(
                 .await?;
                 TagWrite::Unchanged
             }
-            Some(_) if !may_move => return Ok(TagWrite::Refused),
+            Some(current) if !may_move => return Ok(TagWrite::Refused { current }),
             Some(previous) => {
                 sqlx::query!(
                     r#"

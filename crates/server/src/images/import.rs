@@ -16,6 +16,13 @@
 //!   repository's immutability, the change runs past the publish policy of
 //!   the administrator who started the import, and the caller must be
 //!   allowed to push the image ([`Registry::rbac_allows`]).
+//! * What becomes of a tag is decided before its layers are copied, and again
+//!   by the write, under the tag's lock: a tag pushed to Forge during the
+//!   copy is moved only by an import that overwrites, and the outcome is what
+//!   the write found. A refused write stores neither the manifest nor the
+//!   tag; the layers copied for it are links no manifest names, which the
+//!   sweeper removes ([`super::gc`]), and an index's children are untagged
+//!   manifests, which retention's untagged rules cover.
 //! * A referrer (a signature, an SBOM: a manifest with a `subject`) that the
 //!   source holds by digest only is copied by [`Registry::import_referrer`]
 //!   once its subject is in the image. A signature cosign stores under a
@@ -36,7 +43,7 @@ use forge_core::authz::Level;
 use forge_core::net::upstream::RequestClass;
 use forge_core::repo::proxy::Credentials;
 use forge_db::model::{RepoKind, Repository};
-use forge_db::oci_dao::{self, LinkOutcome, TagWrite};
+use forge_db::oci_dao::{self, LinkOutcome};
 use forge_format_api::images::{
     CatalogPage, ImageError, ManifestBlob, ManifestInfo, ParsedManifest, Reference, TagPage,
     MAX_MANIFEST_BYTES,
@@ -47,7 +54,7 @@ use reqwest::Method;
 use super::digest::ContentDigest;
 use super::dispatch::Target;
 use super::proxy::{content_type, read_limited, Upstream};
-use super::push::require_linked;
+use super::push::{require_linked, StoreOutcome, TagChange};
 use super::{is_upstream_read_error, upstream_body_reader, Failure, ImgResult, Registry};
 
 /// How deep indexes may nest below the copied manifest.
@@ -204,7 +211,8 @@ pub enum ImageOutcome {
     Created,
     /// The tag pointed at `previous` and was moved.
     Replaced { previous: String },
-    /// The image already holds it; nothing was written.
+    /// The image already holds it, or a push stored the same manifest under
+    /// the tag while the import copied it.
     Identical,
     /// The tag points at `existing` and stays: the import does not
     /// overwrite, or the repository's tags are `immutable`.
@@ -308,20 +316,44 @@ impl Registry {
         bytes += self
             .copy_references(&t, &upstream, &fetched, options, 0)
             .await?;
-        let committed = self
-            .commit_manifest(
+        // The copy took its time, and the tag may have been pushed meanwhile:
+        // from here on only what the write finds counts, not `existing`. An
+        // import that does not overwrite gets here only without a tag, so it
+        // may create one and never move one.
+        let stored = self
+            .store_manifest(
                 &t,
                 &options.principal,
                 &fetched.digest,
                 &fetched.body,
                 &fetched.parsed,
                 &[tag.to_string()],
+                options.overwrite,
             )
             .await?;
-        let tag_written = committed
-            .tags
-            .iter()
-            .any(|(_, write)| matches!(write, TagWrite::Created | TagWrite::Moved { .. }));
+        let committed = match stored {
+            StoreOutcome::Stored(committed) => committed,
+            StoreOutcome::TagKept {
+                existing,
+                immutable,
+                ..
+            } => {
+                return Ok(ImportedImage {
+                    digest: Some(digest),
+                    outcome: ImageOutcome::Conflict {
+                        existing,
+                        immutable,
+                    },
+                    bytes_copied: bytes,
+                });
+            }
+        };
+        let outcome = match committed.tags.into_iter().next() {
+            Some(TagChange::Moved { previous }) => ImageOutcome::Replaced { previous },
+            Some(TagChange::Unchanged) => ImageOutcome::Identical,
+            Some(TagChange::Created) | None => ImageOutcome::Created,
+        };
+        let tag_written = outcome != ImageOutcome::Identical;
         oci_dao::set_imported_times(
             pool,
             repo.id,
@@ -333,10 +365,6 @@ impl Registry {
             options.downloaded_at,
         )
         .await?;
-        let outcome = match existing {
-            Some(previous) => ImageOutcome::Replaced { previous },
-            None => ImageOutcome::Created,
-        };
         audit(repo, image, tag, &digest, &outcome, options);
         Ok(ImportedImage {
             digest: Some(digest),
