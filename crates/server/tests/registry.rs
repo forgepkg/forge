@@ -1608,6 +1608,159 @@ async fn admins_delete_an_image_of_many_manifests_in_batches() {
     assert_eq!(oci.head(&other, "manifests/v0").await.status(), 200);
 }
 
+/// Collects what a `fmt` subscriber writes.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Captured {
+    /// The lines written that contain `what`.
+    fn lines(&self, what: &str) -> Vec<String> {
+        String::from_utf8(self.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains(what))
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Deleting a whole image commits batch after batch. Cut off by the request
+/// timeout, it leaves the batches committed by then, and the audit log says
+/// who deleted them: the delete is in it from before the first batch (#771).
+#[tokio::test]
+async fn an_image_delete_cut_off_by_the_request_timeout_is_audited() {
+    let srv = common::start_with(
+        common::pool().await,
+        common::ServerOpts {
+            bootstrap_admin: Some((format!("admin{}@example.com", unique()), "adminpw".into())),
+            server_extra: Some("request_timeout_seconds = 4\n".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let repo = repo_name("dock");
+    let created = create_repo(
+        &srv,
+        json!({"name": repo, "kind": "hosted", "format": "docker"}),
+    )
+    .await;
+    let repo_id = created["id"].as_i64().unwrap();
+    let oci = admin_oci(&srv).await;
+    let layer = format!("audited {}", unique()).into_bytes();
+    let first = oci
+        .push_image(&format!("{repo}/app"), "v1", "amd64", &layer)
+        .await;
+    // Newer ones, which go first: a batch of 100, then 20 and the one pushed.
+    let more = 120;
+    seed_manifests(
+        &srv,
+        (repo_id, "app"),
+        repo_id,
+        "app",
+        1..1 + more,
+        "2026-01-01T00:00:00Z",
+        None,
+    )
+    .await;
+    sqlx::query("UPDATE blob SET ref_count = ref_count + $1 WHERE sha256 = $2")
+        .bind(more)
+        .bind(first.trim_start_matches("sha256:"))
+        .execute(&srv.pool)
+        .await
+        .unwrap();
+    let left = async || -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM oci_manifest WHERE repository_id = $1 AND image = 'app'",
+        )
+        .bind(repo_id)
+        .fetch_one(&srv.pool)
+        .await
+        .unwrap()
+    };
+    let (u, p) = srv.admin_basic();
+    let delete = async |image: &str| {
+        srv.client()
+            .delete(format!("{}/admin/repositories/{repo}/images", srv.base_url))
+            .basic_auth(&u, Some(&p))
+            .query(&[("image", image)])
+            .send()
+            .await
+            .unwrap()
+    };
+
+    // The server runs on this test's thread, and logs to its subscriber.
+    // `tracing` asks once whether a log line is wanted, and as long as there
+    // is one subscriber alone, it asks that of the thread that gets to the
+    // line first: another test's, which has none. With two it asks both.
+    let _another = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let captured = Captured::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_ansi(false)
+            .with_env_filter("off,forge::audit=info")
+            .finish(),
+    );
+    let audited = |what: &str| -> Vec<String> {
+        captured
+            .lines(what)
+            .into_iter()
+            .filter(|line| line.contains(&repo))
+            .collect()
+    };
+
+    // The second batch waits for the manifest pushed first until the
+    // request times out.
+    let mut blocker = srv.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM oci_manifest WHERE id = $1 FOR UPDATE")
+        .bind(manifest_id(&srv, repo_id, "app", &first).await)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    assert_eq!(delete("app").await.status(), 408);
+    assert_eq!(left().await, 21, "the first batch stays deleted");
+    let started = audited("image delete started");
+    assert_eq!(started.len(), 1, "{started:?}");
+    for field in ["image=app", "manifests=121", "principal="] {
+        assert!(started[0].contains(field), "{field} in {started:?}");
+    }
+    assert!(audited("image delete repo=").is_empty(), "it did not end");
+    blocker.rollback().await.unwrap();
+
+    // Run again, it ends, and says so.
+    let resp = delete("app").await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.json::<Value>().await.unwrap(),
+        json!({"manifests": 21, "tags": 1})
+    );
+    assert_eq!(audited("image delete started").len(), 2);
+    let ended = audited("image delete repo=");
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    assert!(ended[0].contains("status=200"), "{ended:?}");
+
+    // Nothing to delete: nothing started.
+    assert_eq!(delete("app").await.status(), 404);
+    assert_eq!(audited("image delete started").len(), 2);
+}
+
 /// The statement that takes an image's lock (`oci_dao::lock_image`), as
 /// `common::wait_for_lock_wait` matches it.
 const IMAGE_LOCK: &str = "%pg_advisory_xact_lock%forge.oci_image.%";

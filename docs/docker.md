@@ -388,9 +388,12 @@ The whole image goes 100 manifests at a time, the newest first, each batch
 in a transaction of its own: an image of tens of thousands of manifests
 never keeps them all locked, so pulls and pushes wait for one batch at most.
 An index goes before the manifests it lists. A delete that is interrupted
-(the connection dropped, the server stopped) leaves a smaller image whose
-indexes are whole; delete it again to finish. A manifest pushed to the image
-while the delete runs goes too.
+(the connection dropped, the request timed out, the server stopped) leaves a
+smaller image whose indexes are whole; delete it again to finish. A manifest
+pushed to the image while the delete runs goes too. The
+[audit log](deployment.md) names who deletes the image from before the first
+batch (`image delete started`), and has another line when the delete ended
+(`image delete`): without that one, it was interrupted.
 
 The catalog API (`/v2/_catalog`) is not supported.
 

@@ -29,7 +29,10 @@
 //! Answers `{"manifests": <n>, "tags": <n>}`, what was deleted; **404** when
 //! nothing matched. Each delete is in the audit log (`forge::audit`, "image
 //! delete") with the image and reference, which the admin change log's path
-//! does not name. As after a registry delete, the manifests' configs and
+//! does not name. A whole image's is there from before its first batch too
+//! ("image delete started"): the request timeout, a disconnect or the end of
+//! the process cuts the delete off, and leaves the batches it committed. As
+//! after a registry delete, the manifests' configs and
 //! layers stay linked to the image, pullable by digest, until the registry
 //! sweeper finds them unreferenced and not pushed, mounted or confirmed by a
 //! pusher for `docker.unreferenced_blob_ttl_seconds`; a read does not
@@ -142,7 +145,17 @@ pub async fn delete(
             "tag not found",
         ),
         Target::Image => (
-            delete_image(&state.pool, repo.id, &query.image, grace).await,
+            delete_image(&state.pool, repo.id, &query.image, grace, |manifests| {
+                tracing::info!(
+                    target: "forge::audit",
+                    repo = %repo.name,
+                    image = %query.image,
+                    manifests,
+                    principal = %principal.audit_label(),
+                    "image delete started"
+                );
+            })
+            .await,
             "image not found",
         ),
     };
@@ -367,18 +380,25 @@ async fn delete_manifest(
 
 /// Delete every manifest of the image, with its tags: the newest first, a
 /// batch per transaction, and then what a push added meanwhile, until none
-/// is left.
+/// is left. `starting` is called with how many there are before the first
+/// batch, not at all when there are none: this may be dropped after any
+/// batch, and what was committed by then stays deleted.
 async fn delete_image(
     pool: &sqlx::PgPool,
     repo_id: i64,
     image: &str,
     grace: chrono::Duration,
+    starting: impl FnOnce(usize),
 ) -> sqlx::Result<Deleted> {
     let mut deleted = Deleted::default();
+    let mut starting = Some(starting);
     loop {
         let ids = oci_dao::image_manifest_ids(pool, repo_id, image).await?;
         if ids.is_empty() {
             return Ok(deleted);
+        }
+        if let Some(starting) = starting.take() {
+            starting(ids.len());
         }
         for batch in ids.chunks(IMAGE_DELETE_BATCH) {
             let done =
