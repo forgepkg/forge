@@ -1286,6 +1286,16 @@ What Forge believes, and when:
 - A feed request the named account may not make is challenged like an
   anonymous one (401 with `WWW-Authenticate: Basic`), so a client with
   credentials of its own, such as NuGet, sends them.
+- While the database cannot be reached, an instance goes by the realms it
+  last read, for up to 5 minutes past `auth.realm_cache_ttl_seconds`. Within
+  that time a request with none of their headers is served as usual, and one
+  that names an account is a 503, since the account cannot be looked up. After
+  it, or when the outage starts right after a trusted-header realm was changed
+  on the instance, Forge no longer knows which realms are enabled: every
+  request from a trusted proxy for one of Forge's names that carries no
+  credential of its own is a 503 until the realms can be read again, the web
+  UI's pages included, whether or not a trusted-header realm exists. The
+  [health probes](#health-probes) do not depend on the realms.
 - When the realm last named each account is kept, written at most once a
   minute: **Admin → Service accounts** shows it as the account's last use.
 - Forge answers every feed and registry request the headers authenticated

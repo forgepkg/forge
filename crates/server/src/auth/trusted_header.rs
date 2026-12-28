@@ -408,7 +408,9 @@ impl PrincipalSource for TrustedHeaderSource {
         // others: fail closed rather than serve the request as anonymous.
         // Past their TTL the ones at hand do while a rebuild runs, so a slow
         // database holds up only the requests that carry a realm's headers
-        // (their account lookup needs it anyway).
+        // (their account lookup needs it anyway). That ends a few minutes
+        // past the TTL, with or without a realm among them: one may have been
+        // enabled or disabled since on another instance.
         let snap = match self.realms.current_or_stale().await {
             Ok(snap) => snap,
             Err(e) => {

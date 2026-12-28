@@ -361,9 +361,13 @@ pub async fn attach_principal(
     };
 
     // The trusted-header realms believe only a trusted proxy, and only for
-    // a request addressing this server by one of its own names.
+    // a request addressing this server by one of its own names. The health
+    // probes ignore the caller, so no realm is asked for them: that may need
+    // the database, whose outage must not fail the liveness probe.
     let trusted_header = layer.trusted_header.as_deref().filter(|_| {
-        is_trusted_peer(peer, &layer.trusted_proxies) && host_is_allowed(&req, &layer.allowed_hosts)
+        !crate::health::is_health_path(req.uri().path())
+            && is_trusted_peer(peer, &layer.trusted_proxies)
+            && host_is_allowed(&req, &layer.allowed_hosts)
     });
     let fallback = trusted_header.map(|source| source as &dyn PrincipalSource);
 

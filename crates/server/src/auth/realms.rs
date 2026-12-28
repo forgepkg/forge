@@ -643,6 +643,8 @@ pub struct OidcRealmRuntime {
 
 /// One coherent view of the realm table, plus everything built from it.
 pub struct RealmSnapshot {
+    /// When its build started, before the realm table was read: a realm
+    /// written later may be missing.
     built_at: Instant,
     /// All realm rows, in try-order (priority ascending).
     pub realms: Vec<AuthRealm>,
@@ -690,21 +692,40 @@ impl RealmSnapshot {
     pub fn uses_assertion_issuer(&self) -> bool {
         self.oidc.as_ref().is_some_and(|o| o.federated)
     }
+
+    /// Whether a `trusted_header` realm is enabled, one skipped as malformed
+    /// (and so not in [`Self::trusted_header`]) included.
+    fn enables_trusted_header(&self) -> bool {
+        self.realms
+            .iter()
+            .any(|r| r.enabled && r.kind == KIND_TRUSTED_HEADER)
+    }
 }
 
 /// How often [`RealmAuth::refreshed`] may rebuild the snapshot at most.
 const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How long past its TTL [`RealmAuth::current_or_stale`] still serves a
+/// snapshot that cannot be rebuilt.
+///
+/// Long enough for a database restart or failover, which take seconds to a
+/// few minutes, to pass unnoticed by the requests that carry no credentials.
+/// Short enough to bound what the snapshot may be wrong about: a realm
+/// disabled or deleted elsewhere still names accounts, and the headers of one
+/// created elsewhere are still taken for any others.
+const MAX_OVERDUE: Duration = Duration::from_secs(5 * 60);
+
 /// Per-instance snapshot cache over the `auth_realm` table.
 ///
 /// `snapshot()` serves a cached [`RealmSnapshot`] until the TTL lapses, then
 /// rebuilds it from the database (two cheap queries + pure construction).
-/// `invalidate()` drops the cached snapshot (call after every admin write so
-/// the local instance converges immediately; peers converge within TTL).
+/// `written()`, `reordered()` and `invalidate()` drop the cached snapshot
+/// (call one after every admin write so the local instance converges
+/// immediately; peers converge within TTL).
 /// `refreshed()` rebuilds early for a credential issued under a realm
 /// configuration a peer already has and this instance does not yet.
 /// `current_or_stale()` serves a check every request makes without waiting
-/// on a rebuild.
+/// on a rebuild, for a bounded time.
 pub struct RealmAuth {
     pool: PgPool,
     cache: Cache,
@@ -712,11 +733,16 @@ pub struct RealmAuth {
     /// The auth settings: the session service an OIDC login signs in with.
     settings: Arc<AuthSettingsCache>,
     ttl: Duration,
+    /// [`MAX_OVERDUE`], unless a test set another.
+    max_overdue: Duration,
     snapshot: tokio::sync::RwLock<Option<Arc<RealmSnapshot>>>,
+    /// When a rebuild of [`RealmAuth::snapshot`] last failed.
+    last_failure: std::sync::Mutex<Option<Instant>>,
     /// When [`RealmAuth::refreshed`] last rebuilt the snapshot.
     last_refresh: std::sync::Mutex<Option<Instant>>,
     /// The snapshot built last, for [`RealmAuth::current_or_stale`]: read
-    /// without the lock a rebuild holds. Cleared by [`RealmAuth::invalidate`].
+    /// without the lock a rebuild holds. Outlives an admin write that leaves
+    /// it right about the trusted-header realms ([`RealmAuth::written`]).
     latest: std::sync::Mutex<Option<Arc<RealmSnapshot>>>,
     /// Whether a rebuild [`RealmAuth::current_or_stale`] started still runs.
     rebuilding: AtomicBool,
@@ -764,7 +790,9 @@ impl RealmAuth {
             config,
             settings,
             ttl,
+            max_overdue: MAX_OVERDUE,
             snapshot: tokio::sync::RwLock::new(None),
+            last_failure: std::sync::Mutex::new(None),
             last_refresh: std::sync::Mutex::new(None),
             latest: std::sync::Mutex::new(None),
             rebuilding: AtomicBool::new(false),
@@ -783,8 +811,18 @@ impl RealmAuth {
         self
     }
 
+    /// Serve a snapshot that cannot be rebuilt for `max_overdue` past its TTL
+    /// instead of [`MAX_OVERDUE`] (a test does not wait that long).
+    pub fn with_max_overdue(mut self, max_overdue: Duration) -> Self {
+        self.max_overdue = max_overdue;
+        self
+    }
+
     /// The current snapshot (cached within TTL; rebuilt from the DB after).
+    /// Callers that wait for the same rebuild share its failure: each trying
+    /// again in turn would queue them for a connection timeout apiece.
     pub async fn snapshot(&self) -> anyhow::Result<Arc<RealmSnapshot>> {
+        let asked = Instant::now();
         if let Some(s) = self.snapshot.read().await.as_ref() {
             if s.built_at.elapsed() < self.ttl {
                 return Ok(s.clone());
@@ -797,7 +835,24 @@ impl RealmAuth {
                 return Ok(s.clone());
             }
         }
-        let snap = Arc::new(self.build().await?);
+        let failed_meanwhile = self
+            .last_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some_and(|at| at > asked);
+        if failed_meanwhile {
+            anyhow::bail!("the realm snapshot rebuild this request waited for failed");
+        }
+        let snap = match self.build().await {
+            Ok(snap) => Arc::new(snap),
+            Err(e) => {
+                *self
+                    .last_failure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+                return Err(e);
+            }
+        };
         *slot = Some(snap.clone());
         self.keep_latest(&snap);
         Ok(snap)
@@ -807,9 +862,14 @@ impl RealmAuth {
     /// realms, asked for each request a trusted proxy forwards): the current
     /// one, or, once it is due, the one at hand while a rebuild runs in the
     /// background, so that a slow or unreachable database does not hold up
-    /// requests that carry no credentials at all (health probes among them).
-    /// Only without any snapshot (the first use, or right after an admin
-    /// write here) does it wait for one, as [`Self::snapshot`] does.
+    /// requests that carry no credentials at all.
+    ///
+    /// Without a snapshot, or with one more than [`MAX_OVERDUE`] past its TTL,
+    /// it waits for a rebuild and fails with it, as [`Self::snapshot`] does:
+    /// nobody then knows which realms are enabled, nor whether any is.
+    ///
+    /// Only the trusted-header realms of the answer are current: a write to
+    /// another realm may have been made here since ([`Self::written`]).
     pub async fn current_or_stale(self: &Arc<Self>) -> anyhow::Result<Arc<RealmSnapshot>> {
         let held = self
             .latest
@@ -818,19 +878,19 @@ impl RealmAuth {
             .clone();
         match held {
             Some(snap) if snap.built_at.elapsed() < self.ttl => Ok(snap),
-            Some(stale) => {
+            Some(stale) if stale.built_at.elapsed() < self.ttl + self.max_overdue => {
                 if !self.rebuilding.swap(true, Ordering::AcqRel) {
                     let realms = self.clone();
                     tokio::spawn(async move {
                         if let Err(e) = realms.snapshot().await {
-                            tracing::error!(error = %e, "realm snapshot rebuild failed; the previous one stays in use");
+                            tracing::error!(error = %e, "realm snapshot rebuild failed; the previous one stays in use for a limited time");
                         }
                         realms.rebuilding.store(false, Ordering::Release);
                     });
                 }
                 Ok(stale)
             }
-            None => self.snapshot().await,
+            _ => self.snapshot().await,
         }
     }
 
@@ -875,17 +935,49 @@ impl RealmAuth {
         Ok(snap)
     }
 
-    /// Drop the cached snapshot (after an admin realm write).
+    /// Drop the cached snapshot (after a realm write of any kind).
     pub async fn invalidate(&self) {
-        *self.snapshot.write().await = None;
-        *self
+        self.drop_snapshot(false).await;
+    }
+
+    /// Drop the cached snapshot after an admin write to `realm` (created,
+    /// updated or deleted).
+    ///
+    /// A write to a realm of another kind enables no trusted-header realm. So
+    /// a snapshot without one stays at hand for [`Self::current_or_stale`],
+    /// as old as it is, and an unreachable database does not refuse requests
+    /// no realm could name (#607).
+    pub async fn written(&self, realm: &AuthRealm) {
+        self.drop_snapshot(realm.kind != KIND_TRUSTED_HEADER).await;
+    }
+
+    /// Drop the cached snapshot after an admin reordered the realms, which
+    /// enables none (see [`Self::written`]).
+    pub async fn reordered(&self) {
+        self.drop_snapshot(true).await;
+    }
+
+    /// Drop the cached snapshot. With `keep_without_trusted_header`, one with
+    /// no enabled trusted-header realm stays for [`Self::current_or_stale`].
+    async fn drop_snapshot(&self, keep_without_trusted_header: bool) {
+        // Held to the end: a rebuild that read the table before the write
+        // stores its snapshot before this drops it, never after.
+        let mut slot = self.snapshot.write().await;
+        *slot = None;
+        let mut latest = self
             .latest
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !keep_without_trusted_header
+            || latest.as_ref().is_some_and(|s| s.enables_trusted_header())
+        {
+            *latest = None;
+        }
     }
 
     /// Rebuild the snapshot from the realm table.
     async fn build(&self) -> anyhow::Result<RealmSnapshot> {
+        let built_at = Instant::now();
         let realms = auth_realm_dao::list_realms(&self.pool).await?;
 
         // The credential-forwarding providers built, in order, each with
@@ -1021,7 +1113,7 @@ impl RealmAuth {
         workload_configured_issuers.dedup();
 
         Ok(RealmSnapshot {
-            built_at: Instant::now(),
+            built_at,
             realms,
             chain,
             client_chain,

@@ -292,7 +292,7 @@ pub async fn create(State(state): State<AppState>, Json(body): Json<CreateRealm>
     };
     match inserted {
         Ok(r) => {
-            state.realms.invalidate().await;
+            state.realms.written(&r).await;
             tracing::info!(realm = %r.name, kind = %r.kind, "auth realm created");
             ensure_issuer_keys(&state, &r).await;
             (
@@ -424,7 +424,7 @@ pub async fn update(
     };
     match updated {
         Ok(Some(r)) => {
-            state.realms.invalidate().await;
+            state.realms.written(&r).await;
             tracing::info!(realm = %r.name, kind = %r.kind, enabled = r.enabled, "auth realm updated");
             ensure_issuer_keys(&state, &r).await;
             Json(RealmView::of(&r, state.assertion_issuer.issuer())).into_response()
@@ -470,7 +470,7 @@ pub async fn delete(State(state): State<AppState>, Path(id): Path<i64>) -> Respo
                 if let Err(e) = forget_seed(&state.pool, &r).await {
                     tracing::warn!(realm = %r.name, error = %e, "seed marker not dropped");
                 }
-                state.realms.invalidate().await;
+                state.realms.written(&r).await;
                 StatusCode::NO_CONTENT.into_response()
             }
             Ok(false) => (StatusCode::NOT_FOUND, "realm not found").into_response(),
@@ -703,7 +703,7 @@ pub async fn reorder(State(state): State<AppState>, Json(body): Json<ReorderReal
     // the same conflict.
     match auth_realm_dao::reorder_realms(&state.pool, &body.order).await {
         Ok(ReorderOutcome::Reordered) => {
-            state.realms.invalidate().await;
+            state.realms.reordered().await;
             match auth_realm_dao::list_realms(&state.pool).await {
                 Ok(realms) => Json(views(&state, &realms)).into_response(),
                 Err(e) => db_error(e),

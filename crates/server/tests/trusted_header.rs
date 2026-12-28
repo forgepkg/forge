@@ -702,18 +702,24 @@ async fn an_update_keeps_the_stored_secret() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
-/// The trusted-header realms are asked for every request a trusted proxy
-/// forwards, health probes included: once the realm snapshot is due, the one
-/// at hand serves while a rebuild runs, so an unreachable database does not
-/// hold them all up. Only with no snapshot at all does the check wait (and
-/// fail) for one.
-#[tokio::test]
-async fn past_its_ttl_the_snapshot_at_hand_serves_while_the_database_is_gone() {
+/// The realm snapshots of an instance on `pool`, due after a second and
+/// served for `max_overdue` past that.
+async fn realm_auth(
+    pool: &sqlx::PgPool,
+    max_overdue: std::time::Duration,
+) -> std::sync::Arc<forge_server::auth::RealmAuth> {
+    realm_auth_with(pool, common::envelope(pool).await, max_overdue)
+}
+
+/// [`realm_auth`] with an envelope service that need not be on `pool`.
+fn realm_auth_with(
+    pool: &sqlx::PgPool,
+    envelope: std::sync::Arc<forge_crypto::EnvelopeService>,
+    max_overdue: std::time::Duration,
+) -> std::sync::Arc<forge_server::auth::RealmAuth> {
     use figment::providers::Format as _;
     use std::sync::Arc;
 
-    // A pool of its own: closing it stands for the database going away.
-    let pool = common::pool().await;
     let config = forge_server::config::Config::from_figment(figment::Figment::new().merge(
         figment::providers::Toml::string(
             r#"
@@ -735,7 +741,6 @@ async fn past_its_ttl_the_snapshot_at_hand_serves_while_the_database_is_gone() {
         ),
     ))
     .expect("valid config");
-    let envelope = common::envelope(&pool).await;
     let issuer = forge_server::auth::AssertionIssuer::new(
         pool.clone(),
         envelope.clone(),
@@ -745,18 +750,105 @@ async fn past_its_ttl_the_snapshot_at_hand_serves_while_the_database_is_gone() {
         pool.clone(),
         std::time::Duration::from_secs(10),
     ));
-    let realms = Arc::new(forge_server::auth::RealmAuth::new(
-        pool.clone(),
-        forge_cache::Cache::l1_only(100),
-        Arc::new(config),
-        issuer,
-        settings,
-        envelope,
-    ));
+    Arc::new(
+        forge_server::auth::RealmAuth::new(
+            pool.clone(),
+            forge_cache::Cache::l1_only(100),
+            Arc::new(config),
+            issuer,
+            settings,
+            envelope,
+        )
+        .with_max_overdue(max_overdue),
+    )
+}
+
+/// Past the snapshot's TTL of a second.
+const DUE: std::time::Duration = std::time::Duration::from_millis(1100);
+
+/// How long a snapshot is served past its TTL, for a test that waits for the
+/// end of it.
+const OVERDUE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A bound no test reaches.
+const LONG: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// What the trusted-header realms of `realms` make of a request with
+/// `headers`, on an instance using `pool`.
+async fn resolve(
+    realms: &std::sync::Arc<forge_server::auth::RealmAuth>,
+    pool: &sqlx::PgPool,
+    headers: &[(&str, &str)],
+) -> forge_core::auth::token::SourceOutcome {
+    use forge_core::auth::token::PrincipalSource as _;
+    let mut map = axum::http::HeaderMap::new();
+    for (name, value) in headers {
+        map.append(
+            axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            value.parse().unwrap(),
+        );
+    }
+    forge_server::auth::TrustedHeaderSource::new(realms.clone(), pool.clone())
+        .resolve(&map, std::net::IpAddr::from([127, 0, 0, 1]))
+        .await
+}
+
+/// A row of the realm table, written past the admin API (another instance's
+/// write, as far as this one can tell).
+async fn insert_realm(
+    pool: &sqlx::PgPool,
+    kind: &str,
+    config: Value,
+) -> forge_db::model::AuthRealm {
+    let name = format!("{}-{}", kind.replace('_', "-"), common::unique());
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO auth_realm (kind, name, enabled, priority, config) \
+         VALUES ($1, $2, true, (SELECT max(priority) + 10 FROM auth_realm), $3) RETURNING id",
+    )
+    .bind(kind)
+    .bind(name)
+    .bind(config)
+    .fetch_one(pool)
+    .await
+    .expect("insert realm");
+    forge_db::auth_realm_dao::find_realm_by_id(pool, id)
+        .await
+        .unwrap()
+        .expect("the realm")
+}
+
+/// [`insert_realm`] of a trusted-header realm creating the accounts it names.
+async fn insert_trusted_header_realm(pool: &sqlx::PgPool) -> forge_db::model::AuthRealm {
+    insert_realm(
+        pool,
+        "trusted_header",
+        json!({
+            "username_header": "x-user",
+            "secret_header": "x-proxy-secret",
+            "secret": SECRET,
+            "auto_provision": true,
+        }),
+    )
+    .await
+}
+
+const HANA: &[(&str, &str)] = &[("x-user", "hana@example.com"), ("x-proxy-secret", SECRET)];
+
+/// The trusted-header realms are asked for every request a trusted proxy
+/// forwards: once the realm snapshot is due, the one at hand serves while a
+/// rebuild runs, so an unreachable database does not hold them all up. With
+/// no snapshot at all the check waits (and fails) for one.
+#[tokio::test]
+async fn past_its_ttl_the_snapshot_at_hand_serves_while_the_database_is_gone() {
+    use std::sync::Arc;
+
+    // A pool of its own: closing it stands for the database going away.
+    let pool = common::pool().await;
+    let realms = realm_auth(&pool, LONG).await;
 
     let built = realms.current_or_stale().await.expect("built");
     pool.close().await;
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    tokio::time::sleep(DUE).await;
     assert!(realms.snapshot().await.is_err(), "the database is gone");
     let at_hand = realms
         .current_or_stale()
@@ -769,6 +861,244 @@ async fn past_its_ttl_the_snapshot_at_hand_serves_while_the_database_is_gone() {
         realms.current_or_stale().await.is_err(),
         "with nothing at hand it waits for a rebuild"
     );
+}
+
+/// The snapshot at hand serves for a bounded time (#607). Past it nobody
+/// knows the enabled realms, so every request is refused, one without a
+/// realm's headers included: they may be those of a realm this instance has
+/// not seen.
+#[tokio::test]
+async fn an_overdue_snapshot_stops_serving() {
+    use forge_core::auth::token::SourceOutcome;
+
+    for with_realm in [false, true] {
+        let pool = common::fresh_pool().await;
+        if with_realm {
+            insert_trusted_header_realm(&pool).await;
+        }
+        let realms = realm_auth(&pool, OVERDUE).await;
+        realms.snapshot().await.expect("built");
+        pool.close().await;
+
+        tokio::time::sleep(DUE).await;
+        assert!(
+            matches!(
+                resolve(&realms, &pool, &[]).await,
+                SourceOutcome::NoCredentials
+            ),
+            "served meanwhile (with a realm: {with_realm})"
+        );
+        tokio::time::sleep(OVERDUE).await;
+        for headers in [&[], HANA] {
+            assert!(
+                matches!(
+                    resolve(&realms, &pool, headers).await,
+                    SourceOutcome::Unavailable
+                ),
+                "refused past the bound (with a realm: {with_realm}, headers: {headers:?})"
+            );
+        }
+    }
+}
+
+/// A realm another instance disabled stops naming accounts at the bound, also
+/// when the realm table alone cannot be read, and an instance that served no
+/// request for that long reads the realms again before it answers (#607).
+#[tokio::test]
+async fn a_realm_disabled_elsewhere_names_nobody_past_the_bound() {
+    use forge_core::auth::token::SourceOutcome;
+
+    let pool = common::fresh_pool().await;
+    let realm = insert_trusted_header_realm(&pool).await;
+    let realms = realm_auth(&pool, OVERDUE).await;
+    assert!(matches!(
+        resolve(&realms, &pool, HANA).await,
+        SourceOutcome::Authenticated(_)
+    ));
+    sqlx::query("UPDATE auth_realm SET enabled = false WHERE id = $1")
+        .bind(realm.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // The accounts stay readable; only the rebuild fails.
+    sqlx::query("ALTER TABLE auth_realm RENAME TO auth_realm_away")
+        .execute(&pool)
+        .await
+        .unwrap();
+    tokio::time::sleep(DUE + OVERDUE).await;
+    assert!(matches!(
+        resolve(&realms, &pool, HANA).await,
+        SourceOutcome::Unavailable
+    ));
+
+    sqlx::query("ALTER TABLE auth_realm_away RENAME TO auth_realm")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        resolve(&realms, &pool, HANA).await,
+        SourceOutcome::NoCredentials
+    ));
+}
+
+/// Which writes leave the knowledge that no trusted-header realm is enabled
+/// in force, and for how long (#607).
+#[tokio::test]
+async fn a_write_keeps_only_a_snapshot_it_leaves_right_about_the_realms() {
+    use forge_core::auth::token::SourceOutcome;
+
+    // No realm, and a write to one of another kind: still none, but the
+    // write does not make that any newer.
+    let pool = common::fresh_pool().await;
+    let local = forge_db::auth_realm_dao::list_realms(&pool)
+        .await
+        .unwrap()
+        .remove(0);
+    let realms = realm_auth(&pool, OVERDUE).await;
+    realms.snapshot().await.expect("built");
+    pool.close().await;
+    tokio::time::sleep(DUE).await;
+    realms.written(&local).await;
+    realms.reordered().await;
+    assert!(realms.snapshot().await.is_err(), "logins read the realms");
+    assert!(matches!(
+        resolve(&realms, &pool, &[]).await,
+        SourceOutcome::NoCredentials
+    ));
+    tokio::time::sleep(OVERDUE).await;
+    assert!(matches!(
+        resolve(&realms, &pool, &[]).await,
+        SourceOutcome::Unavailable
+    ));
+
+    // A trusted-header realm written here: what was known before is void.
+    let pool = common::fresh_pool().await;
+    let realms = realm_auth(&pool, LONG).await;
+    realms.snapshot().await.expect("built");
+    let realm = insert_trusted_header_realm(&pool).await;
+    realms.written(&realm).await;
+    pool.close().await;
+    for headers in [&[], HANA] {
+        assert!(matches!(
+            resolve(&realms, &pool, headers).await,
+            SourceOutcome::Unavailable
+        ));
+    }
+
+    // An enabled realm the snapshot had to skip is not "no realm".
+    let pool = common::fresh_pool().await;
+    insert_realm(
+        &pool,
+        "trusted_header",
+        json!({"username_header": "x-user"}),
+    )
+    .await;
+    let realms = realm_auth(&pool, LONG).await;
+    let built = realms.snapshot().await.expect("built");
+    assert!(built.trusted_header.is_empty(), "skipped");
+    pool.close().await;
+    realms.written(&local).await;
+    assert!(matches!(
+        resolve(&realms, &pool, HANA).await,
+        SourceOutcome::Unavailable
+    ));
+}
+
+/// Requests waiting for the same rebuild fail together: they do not each wait
+/// for a connection in turn (#607).
+#[tokio::test]
+async fn requests_waiting_for_a_failing_rebuild_share_its_failure() {
+    let envelope = common::envelope(&common::pool().await).await;
+    // Nothing listens there; the pool gives up after a second.
+    let down = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_secs(1))
+        .connect_lazy("postgres://forge:forge@127.0.0.1:1/forge")
+        .unwrap();
+    let realms = realm_auth_with(&down, envelope, LONG);
+    let started = std::time::Instant::now();
+    let answers = futures_util::future::join_all((0..20).map(|_| realms.current_or_stale())).await;
+    assert!(answers.iter().all(Result::is_err));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// [`proxied`] on a database of its own, which the test takes away by
+/// closing the pool, and whose only realms are the ones it creates.
+async fn proxied_alone() -> TestServer {
+    let srv = common::start_with(
+        common::fresh_pool().await,
+        ServerOpts {
+            bootstrap_admin: Some((
+                format!("admin{}@example.com", common::unique()),
+                "adminpw".into(),
+            )),
+            auth_extra: Some(r#"trusted_proxy_cidrs = ["127.0.0.1"]"#.into()),
+            server_extra: Some(r#"allowed_hosts = ["127.0.0.1"]"#.into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    // As `main` does before it serves.
+    srv.state.realms.snapshot().await.expect("the realms");
+    srv
+}
+
+/// Create a (disabled) realm of another kind through the admin API.
+async fn create_other_realm(srv: &TestServer) {
+    let (u, p) = srv.admin_basic();
+    let resp = srv
+        .client()
+        .post(format!("{}/admin/realms", srv.base_url))
+        .basic_auth(&u, Some(&p))
+        .json(&json!({
+            "kind": "credential_forwarding",
+            "name": format!("forward-{}", common::unique()),
+            "enabled": false,
+            "config": {"url": "https://upstream.example.com/check", "key_pepper": "0123456789abcdef0123456789abcdef"},
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    assert_eq!(status, 201, "{}", resp.text().await.unwrap());
+}
+
+/// Without a trusted-header realm, an unreachable database does not refuse
+/// the requests a trusted proxy forwards, right after a write to another
+/// realm dropped the snapshot included (#607).
+#[tokio::test]
+async fn without_a_realm_an_outage_right_after_a_realm_write_refuses_nobody() {
+    let srv = proxied_alone().await;
+    create_other_realm(&srv).await;
+    srv.pool.close().await;
+    let (status, body) = me(me_request(&srv)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body, json!(ANONYMOUS));
+}
+
+/// With a trusted-header realm just created and no snapshot that has it, an
+/// unreachable database refuses the proxy's requests: Forge knew of no realm
+/// before the write, and must not go by that (#607).
+#[tokio::test]
+async fn an_outage_right_after_a_realm_is_created_refuses_the_proxys_requests() {
+    let srv = proxied_alone().await;
+    let realm = create_realm(&srv, true).await;
+    srv.pool.close().await;
+    let (status, body) = me(realm.named(me_request(&srv), "hana@example.com")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let (status, body) = me(me_request(&srv)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    // The liveness probe asks no realm.
+    let resp = srv
+        .client()
+        .get(format!("{}/healthz", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
 }
 
 /// A feed request the headers name but RBAC denies is challenged like an
