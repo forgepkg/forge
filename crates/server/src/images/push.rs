@@ -18,8 +18,8 @@ use forge_core::repo::{PackageMutation, PublishAuthorizationContext, WriteError}
 use forge_db::model::{RepoKind, Repository};
 use forge_db::oci_dao::{self, LinkOutcome, NewManifest, TagWrite, UploadRow};
 use forge_format_api::images::{
-    BlobInfo, ChunkRange, ImageError, ParsedManifest, Reference, Started, StoredManifest,
-    UploadState, MAX_MANIFEST_BYTES,
+    BlobInfo, ChunkRange, ImageError, ParsedManifest, Permission, Reference, Started,
+    StoredManifest, UploadState, MAX_MANIFEST_BYTES,
 };
 use forge_format_api::FormatError;
 use futures_util::{StreamExt, TryStreamExt};
@@ -27,7 +27,7 @@ use tokio_util::io::StreamReader;
 use uuid::Uuid;
 
 use super::digest::ContentDigest;
-use super::dispatch::{Decision, RequestCtx, Target};
+use super::dispatch::{challenge, Decision, RequestCtx, Target};
 use super::{mutable, Failure, ImgResult, Registry, RequestBodyError};
 
 /// A manifest [`Registry::commit_manifest`] stored.
@@ -160,7 +160,9 @@ impl Registry {
 
     /// Link `digest` into the target image without uploading it: from the
     /// image `from` the caller may read, or (without `from`) when the image
-    /// already has it. Its size; `None` when it cannot be mounted.
+    /// already has it. Its size; `None` when it cannot be mounted. A caller
+    /// who may read `from`, with a registry token that does not cover it, is
+    /// challenged for one that covers both images.
     async fn mount(
         &self,
         ctx: &RequestCtx,
@@ -195,7 +197,11 @@ impl Registry {
             RepoKind::Proxy => true,
             RepoKind::Group => false,
         };
-        if !serves || self.decide(&ctx.caller, &source, Level::Read).await != Decision::Allow {
+        if !serves {
+            return Ok(None);
+        }
+        let decision = self.decide(&ctx.caller, &source, Level::Read).await;
+        if !matches!(decision, Decision::Allow | Decision::NeedsScope) {
             return Ok(None);
         }
         let Some(link) =
@@ -203,6 +209,15 @@ impl Registry {
         else {
             return Ok(None);
         };
+        if decision == Decision::NeedsScope {
+            return Err(challenge(
+                &ctx.site,
+                &ctx.target.name,
+                Permission::Write,
+                Some(from),
+                Some("insufficient_scope"),
+            ));
+        }
         let mut tx = forge_db::begin(pool).await?;
         match oci_dao::insert_link_existing(
             &mut tx,

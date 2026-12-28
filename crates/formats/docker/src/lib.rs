@@ -119,16 +119,21 @@ impl FormatSpec for Docker {
         upstream::step(remote, op, fetched)
     }
 
-    fn image_path(&self, method: &str, path: &str) -> Result<ImagePath, ImageError> {
+    fn image_path(&self, method: &str, path: &str, query: &str) -> Result<ImagePath, ImageError> {
         let (endpoint, rest) = path::split(path).ok_or(ImageError::NotAnEndpoint)?;
         let name = endpoint.name().unwrap_or_default().to_string();
         if !reference::valid_name(&name) {
             return Err(ImageError::NameInvalid { name, hint: None });
         }
+        let source = match (&endpoint, method) {
+            (Endpoint::UploadStart { .. }, "POST") => protocol::mount_source(query, &name),
+            _ => None,
+        };
         Ok(ImagePath {
             name,
             endpoint: rest,
             permission: permission(&endpoint, method),
+            source,
         })
     }
 
@@ -223,7 +228,7 @@ mod tests {
 
     #[test]
     fn paths_split_into_names_endpoints_and_permissions() {
-        let split = |method: &str, path: &str| Docker.image_path(method, path);
+        let split = |method: &str, path: &str| Docker.image_path(method, path, "");
         let manifest = split("PUT", "/docker/team/app/manifests/1").unwrap();
         assert_eq!(manifest.name, "docker/team/app");
         assert_eq!(manifest.endpoint, "/manifests/1");
@@ -252,6 +257,26 @@ mod tests {
             split("GET", "/A/b/manifests/x"),
             Err(ImageError::NameInvalid { .. })
         ));
+    }
+
+    #[test]
+    fn a_push_names_the_image_it_mounts_from() {
+        let source = |method: &str, path: &str, query: &str| {
+            Docker.image_path(method, path, query).unwrap().source
+        };
+        let start = "/a/b/blobs/uploads/";
+        let digest = format!("sha256:{}", "11".repeat(32));
+        let from = |from: &str| format!("mount={digest}&from={from}");
+        assert_eq!(source("POST", start, &from("c/d")), Some("c/d".into()));
+        assert_eq!(source("POST", start, &from("c%2Fd")), Some("c/d".into()));
+        // Nothing to mount, the image itself, or no image name.
+        assert_eq!(source("POST", start, ""), None);
+        assert_eq!(source("POST", start, "from=c/d"), None);
+        assert_eq!(source("POST", start, &from("a/b")), None);
+        assert_eq!(source("POST", start, &from("c/d%22,error=%22x")), None);
+        // Only the start of an upload mounts.
+        assert_eq!(source("PATCH", &format!("{start}x"), &from("c/d")), None);
+        assert_eq!(source("GET", "/a/b/manifests/x", &from("c/d")), None);
     }
 
     #[test]

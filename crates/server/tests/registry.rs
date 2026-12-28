@@ -3038,6 +3038,88 @@ async fn cross_repository_mount_needs_read_on_the_source() {
     assert_eq!(resp.status(), 202, "falls back to an upload");
 }
 
+/// The .NET SDK keeps one token per registry, asks for what a challenge
+/// names, and sends a request again once: one challenge must cover a mount.
+#[tokio::test]
+async fn a_mounts_challenge_names_both_images() {
+    let srv = common::start().await;
+    let repo = repo_name("dock");
+    let hidden = repo_name("dock");
+    for name in [&repo, &hidden] {
+        create_repo(
+            &srv,
+            json!({"name": name, "kind": "hosted", "format": "docker"}),
+        )
+        .await;
+    }
+    let (source, target) = (format!("{repo}/base"), format!("{repo}/app"));
+    let admin = admin_oci(&srv).await;
+    let digest = admin.push_blob(&source, b"base layer").await;
+    let unreadable = admin
+        .push_blob(&format!("{hidden}/base"), b"hidden layer")
+        .await;
+
+    let (user, secret, user_id) = user_with_token(&srv).await;
+    grant(&srv, user_id, &repo, "write").await;
+    let dev = Oci::new(&srv, Some((user, secret)));
+    let mount = |auth: Option<String>, digest: &str, from: &str| {
+        let mut req = srv
+            .client()
+            .post(format!("{}/v2/{target}/blobs/uploads/", srv.base_url))
+            .query(&[("mount", digest), ("from", from)]);
+        if let Some(token) = auth {
+            req = req.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+        async move { req.send().await.unwrap() }
+    };
+    let both = format!("repository:{target}:pull,push repository:{source}:pull");
+    let pull = format!("repository:{target}:pull");
+    let push = format!("repository:{target}:pull,push");
+    let from_source = format!("repository:{source}:pull");
+
+    // Whatever the token at hand lacks, the challenge names all of it.
+    for (scopes, error) in [
+        (None, false),
+        (Some(&pull), true),
+        (Some(&from_source), true),
+        (Some(&push), true),
+    ] {
+        let auth = match scopes {
+            Some(scope) => Some(dev.token(std::slice::from_ref(scope)).await),
+            None => None,
+        };
+        let resp = mount(auth, &digest, &source).await;
+        assert_eq!(resp.status(), 401, "{scopes:?}");
+        let challenge = resp.headers()["www-authenticate"].to_str().unwrap();
+        assert!(
+            challenge.contains(&format!("scope=\"{both}\"")),
+            "{scopes:?}: {challenge}"
+        );
+        assert_eq!(
+            challenge.contains("error=\"insufficient_scope\""),
+            error,
+            "{scopes:?}: {challenge}"
+        );
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["errors"][0]["code"], "UNAUTHORIZED", "{body}");
+    }
+    // The scope as the challenge says it, in one parameter, is enough.
+    let token = dev.token(&[both]).await;
+    assert_eq!(mount(Some(token), &digest, &source).await.status(), 201);
+
+    // Nothing a new token would change is challenged: an image the caller may
+    // not read, a blob the source does not hold, one the target has already.
+    let token = dev.token(&[push]).await;
+    for (digest, from, status) in [
+        (&unreadable, format!("{hidden}/base"), 202),
+        (&sha(b"nobody has it"), source.clone(), 202),
+        (&digest, source.clone(), 201),
+    ] {
+        let resp = mount(Some(token.clone()), digest, &from).await;
+        assert_eq!(resp.status(), status, "{digest} from {from}");
+    }
+}
+
 #[tokio::test]
 async fn host_based_routing_serves_a_repository_at_the_root() {
     let srv = common::start().await;
