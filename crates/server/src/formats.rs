@@ -1213,7 +1213,24 @@ impl Ctx<'_> {
         Ok(target)
     }
 
-    /// The hosted write path of `target`, with the caller's selectors.
+    /// `filter`, the caller's on the repository a change lands in, and for a
+    /// change through a group also what the caller may read of the group: its
+    /// selector there applies in addition to the member's, as for Docker
+    /// groups (#651).
+    async fn through_group(&self, filter: PackageFilter) -> PackageFilter {
+        if self.repo.kind() != RepoKind::Group {
+            return filter;
+        }
+        filter.intersect(
+            self.state
+                .authz
+                .package_filter(&self.principal, self.repo)
+                .await,
+        )
+    }
+
+    /// The hosted write path of `target`, with the caller's selectors
+    /// ([`Self::through_group`]).
     async fn writer(
         &self,
         target: &Repository,
@@ -1225,6 +1242,9 @@ impl Ctx<'_> {
             .authz
             .package_filter_for(&self.principal, target, permission)
             .await;
+        // Every publish and change passes this filter first, so the group's
+        // selector need not narrow the ones below as well.
+        let filter = self.through_group(filter).await;
         // A redeploy replaces a version's bytes: it takes the delete
         // permission's selector as well.
         let replace_filter = self
@@ -1469,7 +1489,8 @@ impl Ctx<'_> {
                 let needed = level_for_method(&self.method);
                 let allowed = match self.repo.kind() {
                     // A group's changes go to its writable member, checked
-                    // there; reading the group comes first.
+                    // there; reading the group comes first. The selectors
+                    // on both wait for the package, which the body names.
                     RepoKind::Group => self.may(Level::Read, self.repo).await,
                     _ => self.may(needed, self.repo).await,
                 };
@@ -1611,6 +1632,7 @@ impl Ctx<'_> {
                 .package_filter_for(&self.principal, &target, needed)
                 .await
         };
+        let filter = self.through_group(filter).await;
         // A package outside the caller's selector answers like an unknown
         // one, as for NuGet.
         let package = |r: &PackageRef| {

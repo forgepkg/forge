@@ -3170,6 +3170,69 @@ async fn groups_resolve_by_priority_and_push_to_the_writable_member() {
     assert_eq!(resp.status(), 400);
 }
 
+/// A push through a group needs read on the group for the image, the
+/// selector of the caller's grant included (#651 brought the package
+/// formats in line): outside it the push is refused (403) and lands
+/// nowhere, though the caller may push the image to the writable member.
+#[tokio::test]
+async fn a_push_through_a_group_follows_the_selector_on_the_groups_grant() {
+    let srv = common::start().await;
+    let hosted = repo_name("dock");
+    let group = repo_name("group");
+    create_repo(
+        &srv,
+        json!({"name": hosted, "kind": "hosted", "format": "docker"}),
+    )
+    .await;
+    create_repo(
+        &srv,
+        json!({"name": group, "kind": "group", "format": "docker", "writable_member": hosted}),
+    )
+    .await;
+    let resp = admin_post(
+        &srv,
+        &format!("/admin/repositories/{group}/members"),
+        json!({"member": hosted, "priority": 10}),
+    )
+    .await;
+    assert_eq!(resp.status(), 201);
+    let selector = srv.create_selector(&["team-a/*"]).await;
+    let caller = srv.caller().await;
+    srv.grant_role(
+        caller.id,
+        &[(&group, "read", Some(selector)), (&hosted, "write", None)],
+    )
+    .await;
+    let oci = Oci::new(&srv, Some((caller.username, caller.token)));
+
+    let outside = format!("{group}/team-b/app");
+    let resp = oci
+        .request(
+            Method::POST,
+            &format!("/v2/{outside}/blobs/uploads/"),
+            "pull,push",
+            &outside,
+        )
+        .await
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    let resp = oci
+        .put_manifest(&outside, "1", OCI_MANIFEST, &image(&config("amd64"), &[]))
+        .await;
+    assert_eq!(resp.status(), 403);
+    let direct = format!("{hosted}/team-b/app");
+    assert_eq!(oci.get(&direct, "manifests/1").await.status(), 404);
+
+    // On the member directly, and inside the selector through the group.
+    oci.push_image(&direct, "1", "amd64", b"direct").await;
+    oci.push_image(&format!("{group}/team-a/app"), "1", "amd64", b"via group")
+        .await;
+    let landed = format!("{hosted}/team-a/app");
+    assert_eq!(oci.get(&landed, "manifests/1").await.status(), 200);
+}
+
 /// A group's additional names address the group by path as its own name does:
 /// pulls, pushes (to its writable member), tags, mounts and tokens name the
 /// image as the client wrote it, and access is the group's.

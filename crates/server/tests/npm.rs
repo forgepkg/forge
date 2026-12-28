@@ -1887,6 +1887,163 @@ async fn a_group_takes_no_changes_into_a_repository_removed_from_it() {
     assert_eq!(direct.ok_packument("pkg", false).await, before);
 }
 
+/// The changes an npm client makes to version 1.0.0 of package `name`,
+/// which has the tag `stable`, in the order to make them in: each with the
+/// status that says it was made.
+fn changes_of(npm: &Npm, name: &str) -> Vec<(&'static str, reqwest::RequestBuilder, u16)> {
+    use reqwest::Method;
+    let mut doc = publish_body(name, "1.0.0", &tgz(name, "1.0.0"), &["latest", "stable"]);
+    doc.as_object_mut().unwrap().remove("_attachments");
+    doc["versions"]["1.0.0"]["deprecated"] = json!("old");
+    let tag = |method, tag| npm.req(method, &format!("-/package/{name}/dist-tags/{tag}"));
+    vec![
+        ("deprecate", npm.req(Method::PUT, name).json(&doc), 200),
+        (
+            "dist-tag add",
+            tag(Method::PUT, "next").json(&json!("1.0.0")),
+            201,
+        ),
+        ("dist-tag rm", tag(Method::DELETE, "stable"), 200),
+        (
+            "unpublish a tarball",
+            npm.req(
+                Method::DELETE,
+                &format!("{name}/-/{name}-1.0.0.tgz/-rev/1-x"),
+            ),
+            200,
+        ),
+        (
+            "unpublish",
+            npm.req(Method::DELETE, &format!("{name}/-rev/1-x")),
+            200,
+        ),
+    ]
+}
+
+/// A change through a group needs read on the group for the package, the
+/// selector of the caller's grant included (#651): outside it a publish is
+/// refused and a change answers as for a package that does not exist, as
+/// the member's own selector does it. The member's selector holds as well,
+/// and a change made on the member directly takes the member's grant alone.
+#[tokio::test]
+async fn a_change_through_a_group_follows_the_selector_on_the_groups_grant() {
+    let srv = common::start().await;
+    let n = unique();
+    let (hosted, group) = (format!("hosted{n}"), format!("all{n}"));
+    create(
+        &srv,
+        json!({"name": hosted, "kind": "hosted", "format": "npm"}),
+    )
+    .await;
+    create(
+        &srv,
+        json!({"name": group, "kind": "group", "format": "npm", "writable_member": hosted}),
+    )
+    .await;
+    add_member(&srv, &group, &hosted, 10).await;
+    let admin_npm = Npm::new(&srv, &hosted, Some(srv.admin_token().await));
+    let tags = ["latest", "stable"];
+    for name in ["team-a-lib", "team-b-lib", "team-b-open"] {
+        let resp = admin_npm.publish(name, "1.0.0", &tags).await;
+        assert_eq!(resp.status(), 201, "{name}");
+    }
+    let before = admin_npm.ok_packument("team-b-lib", false).await;
+
+    let team_a = srv.create_selector(&["team-a-*"]).await;
+    let libs = srv.create_selector(&["*-lib", "*-new"]).await;
+    let scoped = srv.caller().await;
+    srv.grant_role(
+        scoped.id,
+        &[(&group, "read", Some(team_a)), (&hosted, "delete", None)],
+    )
+    .await;
+    let both = srv.caller().await;
+    srv.grant_role(
+        both.id,
+        &[
+            (&group, "read", Some(team_a)),
+            (&hosted, "delete", Some(libs)),
+        ],
+    )
+    .await;
+    let unscoped = srv.caller().await;
+    srv.grant_role(
+        unscoped.id,
+        &[(&group, "read", None), (&hosted, "delete", None)],
+    )
+    .await;
+    let through = |token: &str| Npm::new(&srv, &group, Some(token.to_string()));
+
+    // Outside the selector on the group nothing is made, and a package that
+    // exists answers like one that does not.
+    for caller in [&scoped, &both] {
+        let npm = through(&caller.token);
+        for version in ["1.0.0", "2.0.0"] {
+            let mut answers = Vec::new();
+            for name in ["team-b-lib", "team-b-none"] {
+                let resp = npm.publish(name, version, &["latest"]).await;
+                assert_eq!(resp.status(), 403, "publish {name} {version}");
+                answers.push(resp.text().await.unwrap());
+            }
+            assert_eq!(answers[0], answers[1], "publish {version}");
+        }
+        let existing = changes_of(&npm, "team-b-lib");
+        let unknown = changes_of(&npm, "team-b-none");
+        for ((what, existing, _), (_, unknown, _)) in existing.into_iter().zip(unknown) {
+            let existing = existing.send().await.unwrap();
+            let unknown = unknown.send().await.unwrap();
+            assert_eq!(existing.status(), 404, "{what}");
+            assert_eq!(unknown.status(), 404, "{what}");
+            assert_eq!(
+                existing.text().await.unwrap().replace("team-b-lib", "_"),
+                unknown.text().await.unwrap().replace("team-b-none", "_"),
+                "{what}"
+            );
+        }
+    }
+    assert_eq!(admin_npm.ok_packument("team-b-lib", false).await, before);
+    assert_eq!(admin_npm.packument("team-b-none", false).await.0, 404);
+
+    // The member's selector holds as well as the group's: `both` publishes
+    // what the two include only.
+    let npm = through(&both.token);
+    assert_eq!(
+        npm.publish("team-a-new", "1.0.0", &tags).await.status(),
+        201
+    );
+    assert_eq!(
+        npm.publish("team-a-app", "1.0.0", &tags).await.status(),
+        403
+    );
+
+    // Inside the selector, on the member directly, and without a selector on
+    // the group, every change is made.
+    let direct = Npm::new(&srv, &hosted, Some(scoped.token.clone()));
+    for (who, npm, name) in [
+        ("inside the selector", through(&scoped.token), "team-a-lib"),
+        ("on the member", direct, "team-b-lib"),
+        ("no selector", through(&unscoped.token), "team-b-open"),
+    ] {
+        let resp = npm.publish(name, "2.0.0", &["latest"]).await;
+        assert_eq!(resp.status(), 201, "{who}: publish");
+        // Back to the one version the changes are about.
+        let undo = npm.req(
+            reqwest::Method::DELETE,
+            &format!("{name}/-/{name}-2.0.0.tgz/-rev/1-x"),
+        );
+        assert_eq!(undo.send().await.unwrap().status(), 200, "{who}");
+        for (what, request, made) in changes_of(&npm, name) {
+            if what == "unpublish" {
+                let resp = npm.publish(name, "3.0.0", &["latest"]).await;
+                assert_eq!(resp.status(), 201, "{who}: publish");
+            }
+            let resp = request.send().await.unwrap();
+            assert_eq!(resp.status(), made, "{who}: {what}");
+        }
+        assert_eq!(admin_npm.packument(name, false).await.0, 404, "{who}");
+    }
+}
+
 #[tokio::test]
 async fn audits_through_nested_groups_keep_every_reserved_name_inside() {
     let srv = common::start().await;
