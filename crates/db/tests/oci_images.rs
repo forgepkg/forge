@@ -7,7 +7,7 @@ mod common;
 use forge_db::oci_dao;
 use forge_db::repository_dao::{self, NewRepository};
 
-use common::{pool, unique};
+use common::{backend_pid, pool, unique, wait_for_lock_wait};
 
 /// Index entries and table rows of `oci_manifest` this transaction read.
 async fn rows_read(conn: &mut sqlx::PgConnection) -> i64 {
@@ -96,32 +96,6 @@ async fn reading_every_image_by_name_reads_each_manifest_a_few_times() {
         read < 2 * IMAGES,
         "listing {IMAGES} images read {read} manifest rows"
     );
-}
-
-/// Wait until the session `pid` is blocked on a lock. Panics after 10 s.
-async fn wait_for_lock_wait(pool: &sqlx::PgPool, pid: i32) {
-    for _ in 0..500 {
-        let waiting: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-             WHERE pid = $1 AND wait_event_type = 'Lock')",
-        )
-        .bind(pid)
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        if waiting {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    panic!("session {pid} never waited for a lock");
-}
-
-async fn backend_pid(conn: &mut sqlx::PgConnection) -> i32 {
-    sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(conn)
-        .await
-        .unwrap()
 }
 
 /// Image retention (and an administrator's manifest delete) locks an image's

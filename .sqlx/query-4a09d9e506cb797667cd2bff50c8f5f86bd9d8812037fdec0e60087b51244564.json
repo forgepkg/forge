@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE proxy_cached_version\n        SET not_found = false,\n            not_found_at = NULL,\n            upstream_missing = false,\n            missing_since = NULL,\n            metadata_refreshed_at = NULL\n        WHERE repository_id = $1 AND version <> '*'\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4a09d9e506cb797667cd2bff50c8f5f86bd9d8812037fdec0e60087b51244564"
+}

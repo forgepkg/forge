@@ -402,12 +402,13 @@ pub async fn reset_for_new_upstream(
     )
     .execute(&mut **tx)
     .await?;
-    // Lock every row first: a delete updates the packages' rows
-    // (`proxy_cached_package`), and a download finishing meanwhile locks its
-    // version's row before its package's.
+    // Locks go in the order a finishing download takes them: the versions,
+    // their packages' rows (`proxy_cached_package`, which the delete below
+    // updates), and the package-level markers last.
     sqlx::query!(
         "SELECT count(*) FROM (
-             SELECT 1 FROM proxy_cached_version WHERE repository_id = $1 ORDER BY id FOR UPDATE
+             SELECT 1 FROM proxy_cached_version
+             WHERE repository_id = $1 AND version <> '*' ORDER BY id FOR UPDATE
          ) locked",
         repository_id,
     )
@@ -416,7 +417,7 @@ pub async fn reset_for_new_upstream(
     let deleted = sqlx::query!(
         r#"
         DELETE FROM proxy_cached_version
-        WHERE repository_id = $1 AND NOT downloaded
+        WHERE repository_id = $1 AND NOT downloaded AND version <> '*'
         "#,
         repository_id,
     )
@@ -431,19 +432,42 @@ pub async fn reset_for_new_upstream(
             upstream_missing = false,
             missing_since = NULL,
             metadata_refreshed_at = NULL
-        WHERE repository_id = $1
+        WHERE repository_id = $1 AND version <> '*'
         "#,
         repository_id,
     )
     .execute(&mut **tx)
     .await?;
+    let markers = delete_package_markers(tx, repository_id, None).await?;
     sqlx::query!(
         "DELETE FROM proxy_package_listing WHERE repository_id = $1",
         repository_id,
     )
     .execute(&mut **tx)
     .await?;
-    Ok(deleted)
+    Ok(deleted + markers)
+}
+
+/// Delete the package-level not-found markers (`version = '*'`) of `name`, or
+/// of every package (`None`). The last of a transaction's writes to the
+/// cached versions, as it is a finishing download's
+/// ([`clear_package_marker`]).
+async fn delete_package_markers(
+    tx: &mut Transaction<'_, Postgres>,
+    repository_id: i64,
+    name: Option<&str>,
+) -> sqlx::Result<u64> {
+    Ok(sqlx::query!(
+        r#"
+        DELETE FROM proxy_cached_version
+        WHERE repository_id = $1 AND ($2::text IS NULL OR name = $2) AND version = '*'
+        "#,
+        repository_id,
+        name,
+    )
+    .execute(&mut **tx)
+    .await?
+    .rows_affected())
 }
 
 /// Record that the upstream answered the version listing of package `name`
@@ -539,12 +563,14 @@ pub async fn clear_not_found(
     repository_id: i64,
     name: Option<&str>,
 ) -> sqlx::Result<u64> {
+    // In the order a finishing download locks them: the versions, their
+    // packages' rows (`proxy_cached_package`, which clearing the marker of a
+    // listed version updates), the package-level markers.
     let deleted = sqlx::query!(
         r#"
         DELETE FROM proxy_cached_version
         WHERE repository_id = $1 AND ($2::text IS NULL OR name = $2)
-          AND NOT downloaded
-          AND (version = '*' OR (not_found AND NOT confirmed))
+          AND NOT downloaded AND version <> '*' AND not_found AND NOT confirmed
         "#,
         repository_id,
         name,
@@ -556,7 +582,8 @@ pub async fn clear_not_found(
         r#"
         UPDATE proxy_cached_version
         SET not_found = false, not_found_at = NULL
-        WHERE repository_id = $1 AND ($2::text IS NULL OR name = $2) AND not_found
+        WHERE repository_id = $1 AND ($2::text IS NULL OR name = $2)
+          AND version <> '*' AND not_found
         "#,
         repository_id,
         name,
@@ -564,7 +591,8 @@ pub async fn clear_not_found(
     .execute(&mut **tx)
     .await?
     .rows_affected();
-    Ok(deleted + cleared)
+    let markers = delete_package_markers(tx, repository_id, name).await?;
+    Ok(deleted + cleared + markers)
 }
 
 /// Make a proxy's persisted upstream index due for a refresh: the next read
