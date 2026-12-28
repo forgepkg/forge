@@ -496,11 +496,17 @@ pub enum RemoveMemberOutcome {
     /// removing a group's last owner would silently return it to trusting
     /// every hosted member.
     Owner,
+    /// The member is the group's writable member
+    /// ([`Repository::writable_member_id`]) and was kept: without it the
+    /// group would refuse every publish.
+    Writable,
 }
 
-/// Remove a member from a group unless it is flagged as an owner. The owner
-/// check is part of the `DELETE`, so a flag set concurrently is honoured
-/// (the delete re-checks the row it waited for).
+/// Remove a member from a group unless it is flagged as an owner or is the
+/// group's writable member. The owner check is part of the `DELETE`, so a
+/// flag set concurrently is honoured (the delete re-checks the row it waited
+/// for). A writable member named concurrently may be missed; publishes then
+/// find it is no member and are refused.
 pub async fn remove_group_member(
     pool: &PgPool,
     group_id: i64,
@@ -510,6 +516,10 @@ pub async fn remove_group_member(
         r#"
         DELETE FROM group_member
         WHERE group_id = $1 AND member_id = $2 AND NOT owner
+          AND NOT EXISTS (
+              SELECT 1 FROM repository g
+              WHERE g.id = $1 AND g.config->'writable_member_id' = to_jsonb($2::bigint)
+          )
         "#,
         group_id,
         member_id,
@@ -521,16 +531,16 @@ pub async fn remove_group_member(
     }
     // Only picks the answer; nothing was deleted either way.
     let kept = sqlx::query_scalar!(
-        r#"SELECT 1 AS "one!" FROM group_member WHERE group_id = $1 AND member_id = $2"#,
+        r#"SELECT owner FROM group_member WHERE group_id = $1 AND member_id = $2"#,
         group_id,
         member_id,
     )
     .fetch_optional(pool)
     .await?;
-    Ok(if kept.is_some() {
-        RemoveMemberOutcome::Owner
-    } else {
-        RemoveMemberOutcome::NotFound
+    Ok(match kept {
+        Some(true) => RemoveMemberOutcome::Owner,
+        Some(false) => RemoveMemberOutcome::Writable,
+        None => RemoveMemberOutcome::NotFound,
     })
 }
 

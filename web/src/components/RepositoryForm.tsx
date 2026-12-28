@@ -626,6 +626,10 @@ export function RepositoryForm({
   const isNpm = values.format === NPM_FORMAT.id
   // NuGet, npm: packages with versions (not docker images, not raw files).
   const isPackage = !isDocker && !isRaw
+  // A new group has no members yet; the server refuses to name a repository
+  // that is not one of an existing group's.
+  const writableMemberRule =
+    mode === 'create' ? 'make it a member too' : "it must be one of the group's members"
   // What the repository holds, for the help texts.
   const things = isDocker ? 'images' : isRaw ? 'files' : 'packages'
 
@@ -1273,19 +1277,19 @@ export function RepositoryForm({
                     isNpm ? (
                       <>
                         Optional. The hosted npm repository that <Code>npm publish</Code>,
-                        dist-tag changes and unpublishes through this group go to (make it
-                        a member too). Leave empty to refuse them.
+                        dist-tag changes and unpublishes through this group go to (
+                        {writableMemberRule}). Leave empty to refuse them.
                       </>
                     ) : isPackage ? (
                       <>
                         Optional. The hosted repository of this format that pushes, unlists
-                        and deletes through this group go to (make it a member too). Leave
+                        and deletes through this group go to ({writableMemberRule}). Leave
                         empty to refuse them.
                       </>
                     ) : (
                       <>
                         Optional. The hosted docker repository that <Code>docker push</Code>{' '}
-                        to this group stores images in (make it a member too). Leave empty
+                        to this group stores images in ({writableMemberRule}). Leave empty
                         to refuse pushes to the group.
                       </>
                     )
@@ -1360,7 +1364,6 @@ const DEPLOYMENT_POLICY_FACTS: Record<DeploymentPolicy, string | null> = {
 export function repositoryFacts(repo: RepoView): string[] {
   const docker = repo.format === DOCKER_FORMAT.id
   const raw = repo.format === RAW_FORMAT.id
-  const npm = repo.format === NPM_FORMAT.id
   const facts: string[] = []
   if (repo.kind === 'proxy' && repo.remote_url) {
     facts.push(`caches ${hostOf(repo.remote_url)}`)
@@ -1391,7 +1394,8 @@ export function repositoryFacts(repo: RepoView): string[] {
     const n = repo.reserved_prefixes.length
     if (n > 0) facts.push(`${n} reserved ${n === 1 ? 'prefix' : 'prefixes'}`)
     if (repo.writable_member) {
-      facts.push(`${npm ? 'publishes' : 'pushes'} go to ${repo.writable_member}`)
+      // Named, not promised: a group takes publishes only while it is a member.
+      facts.push(`writable member ${repo.writable_member}`)
     }
   }
   if (docker && repo.host) facts.push(`also at ${repo.host}`)

@@ -20,6 +20,9 @@
 //!   silently return the group to trusting every hosted member. The flag is
 //!   set in the insert that adds the member, and the remove's owner check is
 //!   part of its `DELETE`, so concurrent edits cannot slip between them.
+//! * The group's `writable_member` cannot be removed either (**409**) until
+//!   the group's settings name another or none: publishes through the group
+//!   would silently stop.
 //! * `packages` scopes the member to package ids (see
 //!   `forge_core::repo::group::member_scope`): glob patterns, a content
 //!   selector's syntax, such as `@fortawesome/*` or `Envisia.*`; the group
@@ -365,6 +368,11 @@ pub async fn remove(
         Ok(RemoveMemberOutcome::Owner) => (
             StatusCode::CONFLICT,
             "this member owns the group's package ids; unflag it as owner before removing it",
+        )
+            .into_response(),
+        Ok(RemoveMemberOutcome::Writable) => (
+            StatusCode::CONFLICT,
+            "this member is the group's writable member; name another writable_member or clear it before removing it",
         )
             .into_response(),
         Err(e) => db_error(e),

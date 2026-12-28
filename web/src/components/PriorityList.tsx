@@ -42,6 +42,8 @@ export interface PriorityListProps {
    * Absent for a group without scopes (files, raw): no row offers them.
    */
   onSetPackages?: (member: string, packages: string[]) => void
+  /** The group's writable member, marked in its row. */
+  writableMember?: string | null
   /** Example patterns for the group's format, for the scope dialog. */
   packagesPlaceholder?: string
 }
@@ -57,6 +59,7 @@ export function PriorityList({
   onRemove,
   onToggleOwner,
   onSetPackages,
+  writableMember,
   packagesPlaceholder,
 }: PriorityListProps) {
   const ordered = sortByPriority(members)
@@ -128,6 +131,9 @@ export function PriorityList({
                     </span>
                   ))}
                 </span>
+              )}
+              {m.name === writableMember && (
+                <span className="fg-prio-meta">The group&rsquo;s writable member.</span>
               )}
               {m.kind === 'proxy' && (
                 <span className="fg-prio-meta">A proxy cannot own package ids.</span>

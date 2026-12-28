@@ -1164,14 +1164,22 @@ impl Ctx<'_> {
                 if !self.may(Level::Read, self.repo).await {
                     return Err(authz_denied(&self.principal));
                 }
+                // Among the group's current members only, as for Docker
+                // groups: elsewhere the change would not read back here.
                 let member = match self.repo.writable_member_id() {
-                    Some(id) => repository_dao::find_repository_by_id(&self.state.pool, id)
+                    Some(id) => repository_dao::group_members(&self.state.pool, self.repo.id)
                         .await
                         .map_err(|e| {
                             tracing::error!(error = %e, "writable member lookup failed");
                             (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
                         })?
-                        .filter(|m| m.kind() == RepoKind::Hosted && m.format == self.repo.format),
+                        .into_iter()
+                        .map(|(member, _)| member)
+                        .find(|m| {
+                            m.id == id
+                                && m.kind() == RepoKind::Hosted
+                                && m.format == self.repo.format
+                        }),
                     None => None,
                 };
                 let Some(member) = member else {

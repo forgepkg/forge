@@ -1259,6 +1259,93 @@ async fn group_member_owner_flag() {
     assert_eq!(remove.status(), 204);
 }
 
+/// The member editor and the repository settings keep a group's writable
+/// member one of its members (#714), for every format that has one: naming a
+/// repository that is no member is refused, and so is removing the member
+/// named, until another is named or the setting is cleared.
+#[tokio::test]
+async fn a_groups_writable_member_is_named_and_kept_among_its_members() {
+    let srv = common::start().await;
+    let (u, p) = srv.admin_basic();
+    let send = |method: reqwest::Method, path: String, body: serde_json::Value| {
+        let request = srv
+            .client()
+            .request(method, format!("{}/admin/repositories{path}", srv.base_url))
+            .basic_auth(&u, Some(&p))
+            .json(&body);
+        async move {
+            let resp = request.send().await.unwrap();
+            (resp.status().as_u16(), resp.text().await.unwrap())
+        }
+    };
+    use reqwest::Method;
+    for format in ["nuget", "npm", "docker"] {
+        let s = common::unique();
+        let (a, b, group) = (
+            format!("wa{format}{s}"),
+            format!("wb{format}{s}"),
+            format!("wg{format}{s}"),
+        );
+        for (name, kind) in [(&a, "hosted"), (&b, "hosted"), (&group, "group")] {
+            let body = json!({"name": name, "kind": kind, "format": format});
+            let (status, text) = send(Method::POST, String::new(), body).await;
+            assert_eq!(status, 201, "{format}: {text}");
+        }
+        let add = |member: &str, priority: i32, owner: bool| {
+            send(
+                Method::POST,
+                format!("/{group}/members"),
+                json!({"member": member, "priority": priority, "owner": owner}),
+            )
+        };
+        let name_writable = |member: serde_json::Value| {
+            send(
+                Method::PUT,
+                format!("/{group}"),
+                json!({ "writable_member": member }),
+            )
+        };
+        let remove = |member: &str| {
+            send(
+                Method::DELETE,
+                format!("/{group}/members/{member}"),
+                json!({}),
+            )
+        };
+        assert_eq!(add(&a, 10, true).await.0, 201);
+
+        let (status, text) = name_writable(json!(b)).await;
+        assert_eq!(status, 400, "{format}: {text}");
+        assert!(text.contains("must be a member of the group"), "{text}");
+        assert_eq!(name_writable(json!(a)).await.0, 200);
+
+        // An owner and the writable member: refused for the one, then for
+        // the other.
+        let (status, text) = remove(&a).await;
+        assert_eq!(status, 409, "{format}: {text}");
+        assert!(text.contains("unflag it as owner"), "{text}");
+        let (status, _) = send(
+            Method::PATCH,
+            format!("/{group}/members/{a}"),
+            json!({"owner": false}),
+        )
+        .await;
+        assert_eq!(status, 204);
+        let (status, text) = remove(&a).await;
+        assert_eq!(status, 409, "{format}: {text}");
+        assert!(text.contains("writable member"), "{text}");
+
+        // Another member named, the first one can go; cleared, the other too.
+        assert_eq!(add(&b, 5, false).await.0, 201);
+        assert_eq!(name_writable(json!(b)).await.0, 200);
+        assert_eq!(remove(&a).await.0, 204);
+        assert_eq!(remove(&b).await.0, 409);
+        assert_eq!(name_writable(json!(null)).await.0, 200);
+        assert_eq!(remove(&b).await.0, 204);
+        assert_eq!(remove(&b).await.0, 404);
+    }
+}
+
 /// A member's package scope (#743): set when it is added or later, shown in
 /// the member list, patterns trimmed and deduplicated; a pattern that does
 /// not compile, or names no package id of the group's format without a
