@@ -35,6 +35,29 @@ impl<W> HashingWriter<W> {
             size: 0,
         }
     }
+
+    /// `(sha256_hex, sha512_base64, size)` of the bytes written, as
+    /// [`Self::finalize`] returns them, without flushing the inner writer.
+    pub(crate) fn digests(self) -> (String, String, u64) {
+        let sha256 = hex_lower(&self.sha256.finalize());
+        let sha512 = base64::engine::general_purpose::STANDARD.encode(self.sha512.finalize());
+        (sha256, sha512, self.size)
+    }
+}
+
+/// Over a blocking writer, for a caller that is on a blocking thread already.
+impl<W: std::io::Write> std::io::Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.sha256.update(&buf[..n]);
+        self.sha512.update(&buf[..n]);
+        self.size += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 impl<W> HashingWriter<W>
@@ -50,9 +73,7 @@ where
     /// * `size` — total bytes written.
     pub async fn finalize(mut self) -> std::io::Result<(String, String, u64)> {
         self.inner.flush().await?;
-        let sha256 = hex_lower(&self.sha256.finalize());
-        let sha512 = base64::engine::general_purpose::STANDARD.encode(self.sha512.finalize());
-        Ok((sha256, sha512, self.size))
+        Ok(self.digests())
     }
 }
 

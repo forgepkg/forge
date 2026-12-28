@@ -429,7 +429,7 @@ impl Registry {
         let mut body = response.bytes_stream();
         while let Some(chunk) = body.next().await {
             let chunk = chunk.map_err(|e| upstream_unreachable(&e))?;
-            stage.write(&chunk).await.map_err(staging)?;
+            stage.write(chunk).await.map_err(staging)?;
             progress.send_replace(Progress::Staging {
                 written: stage.written(),
             });
@@ -494,7 +494,7 @@ mod tests {
     }
 
     async fn write(stage: &mut SizedStage, progress: &watch::Sender<Progress>, bytes: &[u8]) {
-        stage.write(bytes).await.unwrap();
+        stage.write(Bytes::copy_from_slice(bytes)).await.unwrap();
         progress.send_replace(Progress::Staging {
             written: stage.written(),
         });

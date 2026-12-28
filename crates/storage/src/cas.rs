@@ -44,7 +44,7 @@ use std::task::{Context, Poll};
 
 use sqlx::PgPool;
 use tempfile::TempPath;
-use tokio::io::{copy, AsyncRead, AsyncWriteExt, ReadBuf};
+use tokio::io::{copy, AsyncRead, ReadBuf};
 use tokio::sync::Semaphore;
 
 use crate::hash::HashingWriter;
@@ -373,8 +373,9 @@ fn handle_path(file: &std::fs::File, fallback: &Path) -> PathBuf {
 pub struct SizedStage {
     temp: tempfile::NamedTempFile,
     /// Through a handle of the file `tempfile` created, never reopened by
-    /// its name.
-    writer: HashingWriter<tokio::fs::File>,
+    /// its name. `None` while a write has it, and after one that failed or
+    /// was cancelled: the stage is of no use then.
+    writer: Option<HashingWriter<std::fs::File>>,
     size: u64,
     written: u64,
     reader: StageReader,
@@ -407,17 +408,24 @@ impl SizedStage {
     /// Append `chunk` to the staged file and its hashes. Once this returns,
     /// readers read it. More bytes than the body declared fail with
     /// [`CasError::SizeMismatch`].
-    pub async fn write(&mut self, chunk: &[u8]) -> Result<(), CasError> {
+    ///
+    /// Hashed and written on a blocking thread: the bytes of a fast upstream
+    /// are always there, and hashing them on the runtime's worker would keep
+    /// the readers' responses waiting for it, chunk after chunk (#915).
+    pub async fn write(&mut self, chunk: bytes::Bytes) -> Result<(), CasError> {
         let len = chunk.len() as u64;
         if len > self.size - self.written {
             return Err(CasError::SizeMismatch {
                 declared: self.size,
             });
         }
-        self.writer.write_all(chunk).await?;
-        // `tokio::fs::File` writes in the background: on to the file before
-        // the bytes count as written.
-        self.writer.flush().await?;
+        let mut writer = self.writer.take().ok_or_else(Self::broken)?;
+        let writer = tokio::task::spawn_blocking(move || {
+            std::io::Write::write_all(&mut writer, &chunk).map(|()| writer)
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        self.writer = Some(writer);
         self.written += len;
         Ok(())
     }
@@ -430,7 +438,8 @@ impl SizedStage {
                 declared: self.size,
             });
         }
-        let (sha256, sha512_base64, size) = self.writer.finalize().await?;
+        let writer = self.writer.ok_or_else(Self::broken)?;
+        let (sha256, sha512_base64, size) = writer.digests();
         let (file, temp_path) = self.temp.into_parts();
         Ok(StagedBlob {
             sha256,
@@ -441,6 +450,11 @@ impl SizedStage {
             reservation: self.reservation,
             own_dir: self.own_dir,
         })
+    }
+
+    /// An earlier write failed or was cancelled part-way.
+    fn broken() -> std::io::Error {
+        std::io::Error::other("an earlier write to the staged file did not complete")
     }
 }
 
@@ -906,7 +920,7 @@ impl Cas {
         let temp = tempfile::Builder::new()
             .prefix(Staging::PREFIX)
             .tempfile_in(own_dir.as_ref().map_or(&self.staging.dir, |own| &own.path))?;
-        let writer = HashingWriter::new(tokio::fs::File::from_std(temp.as_file().try_clone()?));
+        let writer = Some(HashingWriter::new(temp.as_file().try_clone()?));
         // On Windows a positional read moves the handle's file pointer, so
         // readers get a handle of their own rather than the writer's.
         #[cfg(unix)]

@@ -3958,16 +3958,19 @@ async fn links(srv: &TestServer, proxy: &str) -> i64 {
     .unwrap()
 }
 
-/// Whether `proxy` has linked a blob, waiting up to 10 s for it: a layer
-/// served while it downloads is linked after its last byte is served.
+/// Whether `proxy` has linked a blob, waiting for it: a layer served while
+/// it downloads is linked after its last byte is served. All of the layer is
+/// hashed first, which an unoptimized build on a loaded machine takes more
+/// than 10 s for (#915): the bound only ends a wait for a link that never
+/// comes.
 async fn linked_soon(srv: &TestServer, proxy: &str) -> bool {
-    for _ in 0..500 {
-        if links(srv, proxy).await > 0 {
-            return true;
+    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        while links(srv, proxy).await == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    false
+    })
+    .await
+    .is_ok()
 }
 
 /// A proxy serves a layer it does not hold yet while it downloads it: the
