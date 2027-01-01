@@ -101,7 +101,7 @@ rand = { workspace = true }
 # Forge is also offered under the envisia license). Its default `bzip2`
 # feature (compressed messages) is not needed to sign. rPGP draws its
 # randomness through rand_core 0.6.
-pgp = { version = "0.21", default-features = false }
+pgp = { version = "0.22", default-features = false }
 rand_core_06 = { package = "rand_core", version = "0.6", features = ["getrandom"] }
 # Registry Bearer tokens (HS256), the same crate the OIDC verifier uses.
 jsonwebtoken = { workspace = true }
