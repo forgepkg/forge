@@ -109,7 +109,7 @@ jsonwebtoken = { workspace = true }
 lettre = { workspace = true }
 
 # Config: TOML + FORGE_* env overrides.
-figment = { version = "0.10", features = ["toml", "env"] }
+figment = { version = "0.11", features = ["toml", "env"] }
 
 # The binary's global allocator (main.rs): jemalloc, whose background threads
 # hand freed memory back to the system, where glibc's malloc kept it in its
@@ -128,7 +128,7 @@ testcontainers = "0.27"
 testcontainers-modules = { version = "0.15", features = ["postgres"] }
 reqwest = { workspace = true, features = ["multipart", "query"] }
 http-body-util = "0.1"
-figment = { version = "0.10", features = ["toml", "env", "test"] }
+figment = { version = "0.11", features = ["toml", "env", "test"] }
 zip = { version = "9.0", default-features = false, features = ["deflate"] }
 tempfile = { workspace = true }
 # Retention schedules' local times in the admin API tests.
