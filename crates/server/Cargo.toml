@@ -118,7 +118,7 @@ figment = { version = "0.10", features = ["toml", "env"] }
 # jemalloc refuses to start on a kernel whose pages are larger than the ones
 # it was built for; for aarch64 Linux its configure takes 64 KiB, so the arm64
 # image also runs on kernels with 16 or 64 KiB pages.
-tikv-jemallocator = { version = "0.7", features = ["background_threads"] }
+tikv-jemallocator = { version = "0.8", features = ["background_threads"] }
 
 [dev-dependencies]
 # Small MaxMind databases for the traffic statistics' tests.
